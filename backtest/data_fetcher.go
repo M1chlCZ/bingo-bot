@@ -92,6 +92,12 @@ func RunBacktest(symbol, interval string, strategy interfaces.Strategy, startTim
 		return nil, fmt.Errorf("failed to load historical data: %v", err)
 	}
 
+	return RunBacktestOnCandles(symbol, interval, candles, strategy, startTime, endTime, initialBalance)
+}
+
+// RunBacktestOnCandles is RunBacktest for candles that are already in memory.
+func RunBacktestOnCandles(symbol, interval string, candles []models.CandleStick, strategy interfaces.Strategy, startTime, endTime time.Time, initialBalance float64) (*BacktestResult, error) {
+
 	var filteredCandles []models.CandleStick
 	for _, candle := range candles {
 		if (candle.Timestamp.After(startTime) || candle.Timestamp.Equal(startTime)) &&

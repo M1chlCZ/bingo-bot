@@ -58,6 +58,15 @@ type BacktestResult struct {
 	StartingBalance  float64
 	EndingBalance    float64
 	PercentageReturn float64
+
+	// Entries is the number of buys, VetoedEntries how many buy signals a SentimentVeto turned into holds.
+	Entries       int
+	VetoedEntries int
+}
+
+// vetoCounter is implemented by a strategy wrapper that can turn buy signals into holds and counts them.
+type vetoCounter interface {
+	Vetoed() int64
 }
 
 type Runner struct {
@@ -142,6 +151,8 @@ func (r *Runner) Run() (*BacktestResult, error) {
 		pendingCD = 24 * time.Hour
 	}
 
+	peakEquity := startingBalance
+	lastEquity := startingBalance
 	for {
 
 		for _, pair := range r.config.TradingPairs {
@@ -171,6 +182,15 @@ func (r *Runner) Run() (*BacktestResult, error) {
 			}
 		}
 
+		lastEquity = r.markedEquity()
+		if lastEquity > peakEquity {
+			peakEquity = lastEquity
+		} else if peakEquity > 0 {
+			if drawdown := (peakEquity - lastEquity) / peakEquity * 100; drawdown > result.MaxDrawdown {
+				result.MaxDrawdown = drawdown
+			}
+		}
+
 		advancedAll := true
 		for _, pair := range r.config.TradingPairs {
 
@@ -189,7 +209,39 @@ func (r *Runner) Run() (*BacktestResult, error) {
 	result.FinalBalances = r.client.balances
 	r.calculatePerformanceMetrics(result)
 
+	// Whatever is still held at the end is worth its last price, not its quantity added to the cash.
+	result.EndingBalance = lastEquity
+	result.PercentageReturn = (result.EndingBalance - result.StartingBalance) / result.StartingBalance * 100
+	for _, tx := range result.Transactions {
+		if tx.Side == "BUY" {
+			result.Entries++
+		}
+	}
+	if counter, ok := r.config.Strategy.(vetoCounter); ok {
+		result.VetoedEntries = int(counter.Vetoed())
+	}
+
 	return result, nil
+}
+
+// markedEquity is the cash plus every position at its current price, in the quote currency.
+func (r *Runner) markedEquity() float64 {
+	var equity float64
+	counted := make(map[string]bool)
+	for _, pair := range r.config.TradingPairs {
+		if !counted[pair.QuoteAsset] {
+			counted[pair.QuoteAsset] = true
+			quote, _ := r.client.GetBalance(pair.QuoteAsset)
+			equity += quote
+		}
+		price, err := r.client.GetCurrentPrice(pair.Symbol)
+		if err != nil {
+			continue
+		}
+		base, _ := r.client.GetBalance(pair.BaseAsset)
+		equity += base * price
+	}
+	return equity
 }
 
 func (r *Runner) executeTrade(symbol string, signal int, atr, adx float64) error {
@@ -218,7 +270,7 @@ func (r *Runner) executeTrade(symbol string, signal int, atr, adx float64) error
 
 	if signal > 0 { // Buy
 
-		amountStr := fmt.Sprintf("%.8f", tradeAmount)
+		amountStr := fmt.Sprintf("%.8f", tradeAmount/currentPrice)
 
 		_, err = r.client.CreateOrder(symbol, "MARKET", "BUY", amountStr)
 		if err != nil {

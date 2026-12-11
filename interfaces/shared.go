@@ -56,3 +56,10 @@ type ExchangeClient interface {
 
 	FetchHistoricalCandles(symbol string, interval string, startTime, endTime time.Time, limit int) ([]models.CandleStick, error)
 }
+
+// SentimentGate lets a strategy ask whether a new entry is allowed right now. It only ever answers about entries:
+// callers must not use it to hold back an exit. at is the time of the candle the decision is made on; an implementation
+// reads only data that was complete before that moment. A gate that has no data for the pair or the day must allow.
+type SentimentGate interface {
+	BlocksEntry(pair string, at time.Time) (blocked bool, reason string)
+}
