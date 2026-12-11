@@ -101,6 +101,10 @@ func printBacktestResults(result *BacktestResult) {
 	fmt.Printf("Largest Profit: %.2f\n", result.LargestProfit)
 	fmt.Printf("Largest Loss: %.2f\n", result.LargestLoss)
 	fmt.Printf("Profit Factor: %.2f\n", result.ProfitFactor)
+	fmt.Printf("Max Drawdown: %.2f%%\n", result.MaxDrawdown)
+	if result.VetoedEntries > 0 {
+		fmt.Printf("Entries vetoed by sentiment: %d\n", result.VetoedEntries)
+	}
 
 	fmt.Println("\nFinal Balances:")
 	for asset, balance := range result.FinalBalances {

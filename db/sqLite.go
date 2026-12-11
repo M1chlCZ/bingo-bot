@@ -96,8 +96,7 @@ func createBaseTables(db *sql.DB) error {
     symbol TEXT NOT NULL,
     buy_price REAL NOT NULL,
     quantity REAL NOT NULL,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-    order_id INTEGER
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
 	);`
 	if _, err := db.Exec(query); err != nil {
 		logger.Infof("Error creating active_trades table: %v", err)

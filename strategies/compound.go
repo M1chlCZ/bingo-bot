@@ -2486,7 +2486,7 @@ func (cs *CompoundStrategy) evaluatePendingBuys(
 	if confirmed := repo.Confirm(pair, ok); confirmed != nil {
 		logger.InfoColorf(
 			logger.Blue,
-			"[PENDING BUY CONFIRM CANDIDATE] %s => id=%d age=%.1fm score=%.2f quality=%.2f",
+			"[PENDING BUY CONFIRM CANDIDATE] %s => id=%s age=%.1fm score=%.2f quality=%.2f",
 			pair,
 			confirmed.ID,
 			time.Since(confirmed.TriggerTime).Minutes(),
