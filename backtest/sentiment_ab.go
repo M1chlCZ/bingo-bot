@@ -40,9 +40,8 @@ func (c *SentimentComparison) WriteTable(w io.Writer) {
 	fmt.Fprintln(w, "|---|---|---|")
 	row("Entries (buys)", "%d", c.Baseline.Entries, c.WithVeto.Entries)
 	row("Entries vetoed", "%d", c.Baseline.VetoedEntries, c.WithVeto.VetoedEntries)
-	row("Closed trades", "%d", c.Baseline.WinningTrades+c.Baseline.LosingTrades+c.Baseline.BreakEvenTrades, c.WithVeto.WinningTrades+c.WithVeto.LosingTrades+c.WithVeto.BreakEvenTrades)
+	row("Sells (each partial exit counts)", "%d", c.Baseline.WinningTrades+c.Baseline.LosingTrades+c.Baseline.BreakEvenTrades, c.WithVeto.WinningTrades+c.WithVeto.LosingTrades+c.WithVeto.BreakEvenTrades)
 	row("Net return after fees", "%.2f%%", c.Baseline.PercentageReturn, c.WithVeto.PercentageReturn)
 	row("Max drawdown", "%.2f%%", c.Baseline.MaxDrawdown, c.WithVeto.MaxDrawdown)
 	row("Profit factor", "%.2f", c.Baseline.ProfitFactor, c.WithVeto.ProfitFactor)
-	row("Win rate", "%.1f%%", c.Baseline.WinRate, c.WithVeto.WinRate)
 }
