@@ -1,208 +1,215 @@
+# Bingo-Bot
 
-
-# Bingo-Bot 🚀
-Bingo-Bot (Binance GO Bot) is a **work-in-progress**, **experimental trading bot** for Binance, built with **Go** and designed to be flexible, extensible, and easy to use. Whether you're testing strategies or building a robust trading system, Bingo-Bot is here to help!
+Bingo-Bot (Binance Go Bot) is an automated spot trading engine and backtesting framework for Binance, written in Go. It is designed around clean, deterministic strategies, regime-aware portfolio allocation, strict zero-lookahead validation, and low-footprint deployment on Linux servers and Raspberry Pi devices.
 
 ![Bingo-Bot Preview](https://raw.githubusercontent.com/M1chlCZ/bingo-bot/refs/heads/main/github_assets/screenshot.png)
-
----
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/m1chl)
 <a href="https://buymeacoffee.com/xdujifyzvt"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="30"></a>
 
-## ⚡ Features
-- **Automated Trading**: Works with Binance for spot trading. More exchanges coming soon!
-- **Custom Strategies**: Easily implement your own strategies in the `./strategies/` folder.
-- **Market Analysis**: Bot automatically analyzes markets and trades based on market conditions.
-- **Automatic pairs add/remove**: Bot automatically adds new pairs and removes pairs that are not profitable.
-- **Pluggable Exchanges**: Add other exchanges by adhering to the shared interface in `./interfaces/shared.go`.
-- **Stop-Loss and Take-Profit**: Dynamic risk management for trades.
-- **Multi-Pair Trading**: Manage multiple trading pairs with thread-safe operations.
-- **Trend Filtering**: Combines indicators like RSI and MACD for smarter trades.
-- **Docker Support**: Deploy quickly with Docker Compose.
-- **Performance Logging**: Tracks your trades for performance analysis.
+---
+
+## What Changed
+
+The repository recently underwent a major architectural and strategic overhaul focused on net profitability after Binance Spot fees, drawdown control, and simulation-to-live parity:
+
+- **New Default Strategy (`-mode=dualmom`) — All-Regime 4h Volatility-Targeted Dual Momentum:** Replaces high-turnover single-pair scalping (which suffered from fee drag and whipsaws on long-only spot markets) with a disciplined cross-sectional portfolio rotation engine (`strategies/dualmom`, `bot/portfolio_momentum_bot.go`). The original multi-pair `compound` engine remains available behind `-mode=legacy`.
+- **Calibrated 5-State `MarketAnalyzer` (`analysis/marketAnalysis.go`):** Fixed two unit-mismatch bugs where raw price-denominated ATR was compared against a percentage volatility threshold and default candle noise filtering (`0.001`) caused high-priced assets such as BTC to be classified as `Chaotic` nearly continuously. All five states (`StronglyTrending`, `Trending`, `Transitional`, `RangeBound`, `Chaotic`) now operate cleanly across assets of any price scale.
+- **Built-In Paper Trading Mode (`DRY_RUN=true`):** Simulates full portfolio execution against live Binance candles and prices using a configurable virtual starting balance (`DRY_RUN_BALANCE=500`), charging realistic 0.10% per-side spot fees and persisting paper cash, positions, and realized PnL atomically to disk.
+- **Zero-Lookahead Go Portfolio Backtester (`cmd/dualmom-backtest`):** Evaluates strategies strictly on closed bars with next-bar open execution, explicit fee/slippage modeling, and multi-year yearly breakdowns.
+- **Decoupled Daily Sentiment Veto (`interfaces.SentimentGate`, `sentiment/`, `strategies/sentimentVeto.go`):** Network-free entry veto interface with a causal `D-1` CSV replay provider and A/B backtest comparison (`-sentiment-csv`), also wired optionally into `dualmom.Config` for new entries only.
+- **Core Reliability Fixes:** Fixed duplicate `order_id` schema creation in fresh SQLite databases (`db/sqLite.go`), quote-to-base order sizing and mark-to-market drawdown accounting in `backtest/runner.go`, subcommand flag parsing in `backtest/cmd.go`, and `COALESCE` handling for empty `completed_trades` metrics (`metrics/performance.go`).
 
 ---
 
-## 🚀 Getting Started
+## How the Default Strategy Works (`dualmom`)
+
+Binance Spot is long-only and charges roughly 0.10% per side (0.075% with BNB discount) plus spread. High-frequency scalping struggles to overcome this friction, whereas capturing sustained multi-day momentum moves while holding USDC during chaotic drawdowns produces an asymmetric payoff profile.
+
+### 1. Universe and Execution Cadence
+- Trades a curated universe of **25 liquid Binance Spot USDC pairs** (`BTCUSDC`, `ETHUSDC`, `BNBUSDC`, `SOLUSDC`, `XRPUSDC`, `ADAUSDC`, `DOGEUSDC`, `LINKUSDC`, `AVAXUSDC`, `DOTUSDC`, `LTCUSDC`, `BCHUSDC`, `XLMUSDC`, `ATOMUSDC`, `UNIUSDC`, `AAVEUSDC`, `NEARUSDC`, `FILUSDC`, `ALGOUSDC`, `ICPUSDC`, `HBARUSDC`, `TRXUSDC`, `VETUSDC`, `ETCUSDC`, `SANDUSDC`).
+- Evaluates strictly on **closed `4h` UTC candles** (`00:00`, `04:00`, `08:00`, `12:00`, `16:00`, `20:00` UTC + 20s finalization buffer). Any still-forming candle is stripped via `TrimUnclosedCandles` to eliminate repainting.
+- Performs scheduled portfolio rebalances every **5 days (`30` x `4h` bars)**, with **immediate risk-off liquidation** on any `4h` bar close where macro protection triggers.
+
+### 2. Macro and Per-Asset Regime Adaptation (`MarketAnalyzer`)
+Every closed `4h` bar combines a deterministic **BTC EMA hysteresis ladder** (`EMA 30d` = 180 bars and `EMA 100d` = 600 bars, with a +/-1% anti-whipsaw band) with the calibrated 5-state `MarketAnalyzer` classification for both BTC and each candidate pair:
+
+| `MarketState` | BTC Bull (`EMA Ladder > 0`) | BTC Bear (`EMA Ladder = 0`) | Per-Coin Score Multiplier |
+|---|---|---|---|
+| `StronglyTrending` | `1.25x` exposure multiplier | `0.00x` (100% USDC protection) | `1.30x` |
+| `Trending` | `1.05x` exposure multiplier | `0.00x` (100% USDC protection) | `1.10x` |
+| `Transitional` | `0.90x` exposure multiplier | `0.35x` (`BEAR-DECOUPLED` mode) | `1.00x` |
+| `RangeBound` | `0.80x` exposure multiplier | `0.35x` (`BEAR-DECOUPLED` mode) | `0.85x` |
+| `Chaotic` | `0.60x` defensive exposure | `0.00x` (100% USDC protection) | `0.50x` |
+
+- **Macro Risk-Off:** During strong BTC downtrends or `Chaotic` selloffs, the portfolio holds 100% USDC.
+- **Bear-Decoupled Mode:** When BTC is below its long-term EMAs but stabilizes into `RangeBound` or `Transitional`, the bot unlocks a capped `0.35x` allocation exclusively for individual coins that are themselves classified as `Trending` or `StronglyTrending` above their own 50-day EMA.
+
+### 3. Cross-Sectional Ranking and Turnover Control
+- **Absolute Momentum Gate:** A coin is eligible only if `Close > EMA 50d` (`300` x `4h` bars) and its blended multi-horizon return (`7d`, `14d`, `30d`) is strictly positive.
+- **Risk-Adjusted Score:** Eligible assets are ranked by `(blended_return / realized_annualized_vol) * coin_state_multiplier`.
+- **Rank Hysteresis (`TopK = 3`, `KeepBuffer = 2`):** Holds up to 3 leaders and keeps an existing holding as long as it remains within the top 5 and passes trend checks, cutting unnecessary turnover.
+- **Drift Band (`25%` / `12 USDC`):** Existing holdings are trimmed or topped up only when weight drift exceeds 25% relative and at least 12 USDC, avoiding fee burn on minor adjustments.
+
+### 4. Volatility Targeting and Account Safety
+- **Inverse-Volatility Sizing:** Selected coins are weighted inversely to their 20-day realized volatility and scaled to the portfolio annualized volatility target (`DUALMOM_TARGET_VOL`, default `0.35`, capped at `98%` gross exposure). In high-volatility regimes, excess capital stays in USDC automatically.
+- **Minimum Notional & Fee Reserve:** Enforces a `10.5 USDC` minimum order notional (safe for Binance Spot filters on accounts around 500 USDC) and preserves a configurable `0.02 BNB` reserve untouched so spot fee discounts remain active.
+- **Atomic State Persistence:** Stores last evaluated bar, last rebalance bar, managed positions, and paper balances in `/app/data/dualmom_state.json` (or `./dualmom_state.json` locally) using atomic temp-file renames, ensuring restarts never duplicate rebalances or lose cost basis.
+- **Optional `SentimentGate`:** If an `interfaces.SentimentGate` is provided in `dualmom.Config`, it can veto new entries without ever forcing exits of already-held positions.
+
+---
+
+## Historical Backtest Summary (2022-2026)
+
+Backtested with `strategies/dualmom/backtest.go` over 5 years of `4h` Binance Spot candles (`2022-01-01` to `2026-12-01`) across 25 pre-2022 liquid pairs (including underperforming assets to reduce survivorship bias), starting from **500 USDC**, executing strictly on **next-bar open**, with **0.10% fee + 5 bps slippage per side (0.30% round-trip)**:
+
+| Strategy | 500 USDC -> End | 5Y CAGR | Max Drawdown | Sharpe | Profit Factor | 2022 | 2023 | 2024 | 2025 (OOS) | 2026 (OOS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BTC Buy & Hold | $647 | +4.7% | 66.9% | 0.34 | - | -65% | +156% | +121% | -6% | -32% |
+| 25-Coin Equal-Weight | $240 | -14.6% | 75.4% | 0.04 | - | -75% | +93% | +89% | -26% | -32% |
+| DualMom Baseline (EMA ladder only, VT 35%) | $1,022 | +15.7% | 33.4% | 0.78 | 1.47 | -10% | +33% | +32% | +17% | +10% |
+| **All-Regime DualMom V4 (`MarketAnalyzer`, VT 35%)** | **$1,295** | **+21.4%** | **21.7%** | **1.05** | **1.68** | **-9%** | **+39%** | **+55%** | **+11%** | **+19%** |
+
+*Note: Historical simulations do not guarantee future returns. Always validate in `DRY_RUN=true` before trading live capital.*
+
+---
+
+## Getting Started
 
 ### Prerequisites
-- **Go** (1.23)
-- **Docker** and **Docker Compose** (optional)
-- A **Binance API Key and Secret**
-
----
+- **Go 1.25+** (CGo enabled for `go-sqlite3`)
+- **Docker** and **Docker Compose** (recommended for 24/7 operation on Linux / Raspberry Pi)
+- A **Binance Spot API Key and Secret** (with `Enable Reading` and `Enable Spot & Margin Trading`, restricted to your server's IP)
 
 ### Installation
-1. **Clone the Repository**
+
+1. **Clone the repository:**
    ```bash
-   git clone https://github.com/your-repo/bingo-bot.git
+   git clone https://github.com/M1chlCZ/bingo-bot.git
    cd bingo-bot
    ```
 
-2. **Prepare Environment Variables**
-    - Rename `.env.sample` to `.env`:
-      ```bash
-      mv .env.sample .env
-      ```
-    - Fill in your Binance API Key and Secret in the `.env` file:
-      ```env
-      BINANCE_API_KEY=your_api_key
-      BINANCE_API_SECRET=your_api_secret
-      ```
+2. **Configure environment variables:**
+   ```bash
+   cp .env.sample .env
+   ```
+   Set your credentials in `.env`:
+   ```env
+   BINANCE_API_KEY=your_api_key
+   BINANCE_API_SECRET=your_api_secret
+   ```
 
-3. **Run with Docker Compose**:
-    - Update the database volume in the `docker-compose.yml` file if needed:
-      ```yaml
-      volumes:
-        - /path/to/local/folder:/app/sqlite_data
-      ```
-    - Start the bot:
-      ```bash
-      docker-compose up --build
-      ```
+3. **Run in Paper / Dry-Run Mode first (recommended):**
+   ```bash
+   DRY_RUN=true DRY_RUN_BALANCE=500 DUALMOM_TARGET_VOL=0.35 go run .
+   ```
 
-4. **Run Directly with Go**:
-    - Build and run:
-      ```bash
-      go build -o bingo-bot main.go
-      ./bingo-bot
-      ```
-    - Or use `go run`:
-      ```bash
-      go run main.go --log=debug
-      ```
+4. **Deploy with Docker Compose (Linux / Raspberry Pi):**
+   Update the volume path and `DRY_RUN` setting in `docker-compose.yml` as needed, then run:
+   ```bash
+   docker compose up -d --build
+   docker logs -f trading-bot
+   ```
 
 ---
 
-## ⚙️ Configuration
+## Configuration Flags and Environment Variables
 
-### Strategies
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `-mode` | `BOT_MODE` | `dualmom` | Engine mode: `dualmom` (default all-regime rotation) or `legacy` (`MultiPairTradingBot` + `compound`) |
+| `-dry-run` | `DRY_RUN` | `false` | Paper trading mode: simulates orders and 0.10% fees without placing real Binance orders |
+| `-dry-run-balance` | `DRY_RUN_BALANCE` | `500` | Virtual starting USDC capital used when `DRY_RUN=true` |
+| `-target-vol` | `DUALMOM_TARGET_VOL` | `0.35` | Annualized portfolio volatility target (validated plateau: `0.25` conservative to `0.40` aggressive) |
+| `-state-path` | `DUALMOM_STATE_PATH` | `/app/data/dualmom_state.json` or `./dualmom_state.json` | Path for persisted bot and paper portfolio state |
+| `-log` | `LOG_LEVEL` | `info` | Logging verbosity (`trace`, `debug`, `info`, `warn`, `error`) |
+| `-color` | `COLOR_ENABLED` | `true` | Enable ANSI color output |
 
-You can find the default strategies in the `./strategies/` folder. To add your own:
-1. Implement a new struct that adheres to the `Strategy` interface in `./interfaces/shared.go`.
-2. Add your logic for signal generation (e.g., RSI, MACD, Moving Averages).
-3. The bot's trading logic manages multiple pairs using `MultiPairTradingBot`. Ensure your strategy is compatible with this multi-pair setup.
-
-**Example**:
-```go
-type MyCustomStrategy struct {}
-
-func (self *MyCustomStrategy) Calculate(candles []models.CandleStick, pair string, trend bool) (int, error) {
- 
-    return 0, nil
-}
-```
-
-### 🔧 Configuration Explained
-
-Bingo-Bot uses a flexible configuration system found in the config package to manage strategies and settings for different market states. This system allows you to fine-tune how the bot behaves under varying market conditions.
-
-#### MultiTrading Struct
-
-##### The core configuration is handled by the MultiTrading struct, which defines:
-
-**•** Market State Strategies: Separate strategy configurations (Default, Chaotic, Trending, etc.) for different market conditions.
-
-**•** Intervals & Filters: Set how often the bot trades and analyzes the market, and filter markets to include or exclude certain trading pairs.
-
-**•** Analyzer Config: Contains parameters for technical indicators (RSI, MACD, etc.) used in market analysis.
-
-#### Updating Configurations
-
-##### The bot provides methods to update configurations at runtime:
-
-**•** UpdateStrategy(state, strategy): Change the strategy for a specific market state after validating it.
-
-**•** UpdateAnalyzerConfig(analyzerConfig): Update the market analyzer’s parameters.
-
-**•** Other update methods adjust intervals, include/exclude markets, and more.
-
-You can also use default configurations or create your own by modifying the config package.
-```
-conf := config.DefaultMultiTradingConfig()
-bt := bot.NewMultiPairTradingBot(cl, &conf)
-```
-### Exchanges
-1. **Binance** is currently supported. More exchanges are coming soon!
-2. To add a new exchange, implement the `ExchangeClient` interface in `./interfaces/shared.go`.
-3. PRs are welcome for new exchange integrations.
-
-### Adding New Exchanges
-To integrate a new exchange:
-1. Implement the `Exchange` interface in `./interfaces/shared.go`.
-2. Provide methods for fetching market data, creating orders, and managing balances.
-
-### Mutex and Thread Safety
-
-The bot manages multiple trading pairs using internal thread-safe mechanisms.
-- Mutexes are used to handle concurrent access to shared resources such as trading pairs and market data.
-- No manual mutex handling is required for users implementing new strategies or adding pairs. The bot's `MultiPairTradingBot` handles this automatically.
-
-For advanced users integrating new exchanges or modifying the bot, ensure proper thread safety by leveraging `sync.RWMutex` where applicable.
+For legacy `MultiTrading` configuration options, see [CONFIGURATION.md](CONFIGURATION.md).
 
 ---
 
-## 🌟 Example Use Cases
-1. **Day Trading with RSI and MACD**:
-    - Uses a combination of RSI and MACD for smarter trading decisions.
-    - Stop-loss and take-profit are configured dynamically.
-2. **Backtesting Strategies**:
-    - Simulate trading strategies on historical data.
+## Backtesting
+
+### 1. Zero-Lookahead Portfolio Backtest (`dualmom`)
+```bash
+go run ./cmd/dualmom-backtest \
+  -data-dir=./data \
+  -quote=USDC \
+  -interval=4h \
+  -start=2024-06-01 \
+  -balance=500 \
+  -fee=0.001 \
+  -slip-bps=5 \
+  -target-vol=0.35
+```
+
+### 2. Single-Pair Backtest and Sentiment Veto A/B Comparison
+```bash
+go run . run-backtest \
+  -symbol=BTCUSDT \
+  -strategy=spike-detection \
+  -interval=1h \
+  -start=2026-01-01 \
+  -end=2026-12-01 \
+  -balance=10000 \
+  -sentiment-csv=sentiment.csv
+```
+
+See [BACKTESTING.md](BACKTESTING.md) for data fetching, CSV format details, and sentiment replay rules.
 
 ---
 
-## 📂 Project Structure
+## Extending the Bot
+
+Core contracts live in `interfaces/shared.go`:
+
+- **`interfaces.Strategy`** — Pure, network-free signal interface (`Calculate`, `GetCandleInterval`, `Clone`, `GetMarketState`). Strategies under `./strategies/` must remain deterministic with no direct HTTP calls.
+- **`interfaces.SentimentGate`** — Optional entry-only veto interface (`BlocksEntry(pair string, at time.Time) (bool, string)`). Implementations must only read data completed prior to `at` and fail open on missing data.
+- **`interfaces.ExchangeClient`** — Exchange adapter contract for candles, prices, balances, and market/limit orders.
+
+---
+
+## Project Structure
 
 ```plaintext
 bingo-bot/
-├── algos/             # Algos used for trading
-├── analysis/          # Market analysis
-├── bot/               # Core bot logic for trading
-├── client/            # Binance API client
-├── config/            # Config for trading bot
-├── db/                # SQLite integration for logging trades
-├── interfaces/        # Shared interfaces for strategies and exchanges
-├── logger/            # Logger implementation
-├── metrics/           # metrics reporting (wip)
-├── ml/                # experimental ml model for predicting when to buy (wip/experimental)
-├── models/            # structs for data models
-├── plotter/           # Plotting for performance of the bot (wip)
-├── strategies/        # Default and custom trading strategies
-├── types/             # Custom types structs for the bot
-├── utils/             # Utility functions (Performance, Time, etc.)
-├── main.go            # Entry point for the bot
-├── Dockerfile         # Docker file for building the bot
-└── docker-compose.yml # Docker Compose for easy deployment
+├── algos/                  # Technical indicators (EMA, RSI, MACD, Bollinger, ATR, ADX, etc.)
+├── analysis/               # Calibrated 5-state MarketAnalyzer and regime scoring
+├── audit/                  # Structured trade and access audit logging
+├── backtest/               # Single-pair backtester, mock exchange, and sentiment A/B runner
+├── bot/                    # PortfolioMomentumBot (dualmom) and legacy MultiPairTradingBot
+├── client/                 # Rate-limited Binance Spot API client
+├── cmd/
+│   ├── backtest.go         # CLI router for fetch-data and run-backtest
+│   └── dualmom-backtest/   # Zero-lookahead multi-asset Dual Momentum backtester CLI
+├── config/                 # Legacy MultiTrading configuration profiles
+├── db/                     # SQLite persistence and schema migrations
+├── interfaces/             # Shared Strategy, ExchangeClient, and SentimentGate contracts
+├── logger/                 # Structured logger and env helpers
+├── metrics/                # Periodic performance summary reporting
+├── models/                 # Domain models (CandleStick, MarketState, ActiveTrade, etc.)
+├── sentiment/              # Causal daily sentiment replay provider and MoodGate
+├── strategies/
+│   ├── dualmom/            # All-Regime 4h Volatility-Targeted Dual Momentum engine & backtester
+│   ├── compound.go         # Legacy multi-indicator compound strategy
+│   ├── sentimentVeto.go    # Entry-only SentimentGate decorator for Strategy
+│   └── spike.go            # Spike detection strategy
+├── main.go                 # Application entrypoint
+├── Dockerfile              # Container build definition
+└── docker-compose.yml      # Docker Compose deployment configuration
 ```
 
 ---
 
-## ⚠️ Experimental 🚨
-- **Bingo-Bot is experimental and should NOT be used with real money unless fully tested!**
-- Trading involves risk. Use at your own discretion.
+## Risk Disclaimer
 
----
+Bingo-Bot is experimental trading software provided for educational and research purposes. Cryptocurrency markets are highly volatile and trading carries substantial risk of capital loss. Always test thoroughly in `DRY_RUN=true` mode before deploying real capital, and never trade funds you cannot afford to lose.
 
-## 🤝 Contributing
-Contributions are **welcome and encouraged**!  
-Feel free to submit **pull requests**, **bug reports**, or **feature requests**.
+## Contributing
 
----
+Pull requests, bug reports, and architecture proposals are welcome. Please keep strategies under `./strategies/` deterministic and free of direct network calls, include unit tests (`go test -race ./...`), and report backtest results transparently with realistic fees and slippage.
 
-## 🔧 TODO
-- [ ] Add backtesting framework.
-- [x] Improve logging and analytics.
-- [ ] Integrate more exchanges.
-- [X] Add more strategies (Bollinger Bands, Stochastic Oscillator, etc.).
+## License
 
----
-
-## 📜 License
-MIT License.
-
----
-
-### Happy Trading! 🚀
-
----
+MIT License. See [LICENSE.txt](LICENSE.txt) for details.
