@@ -17,7 +17,7 @@ func calculatePerformance(db *sql.DB, binanceClient interfaces.ExchangeClient) (
 
 	queryCompleted := `
 		SELECT 
-			SUM(profit_loss) as total_profit_loss
+			COALESCE(SUM(profit_loss), 0) as total_profit_loss
 		FROM completed_trades`
 	var totalProfitLoss float64
 	err := db.QueryRow(queryCompleted).Scan(&totalProfitLoss)

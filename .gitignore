@@ -9,4 +9,6 @@ exclude.txt
 trades.db
 trades.db-shm
 trades.db-wal
+dualmom_state.json
+dualmom_state.json.tmp
 tasks.md

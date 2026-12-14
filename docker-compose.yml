@@ -4,8 +4,15 @@ services:
       context: .
     container_name: trading-bot
     restart: always
+    env_file:
+      - .env
+    environment:
+      - BOT_MODE=dualmom
+      - DRY_RUN=true
+      - DRY_RUN_BALANCE=500
+      - DUALMOM_TARGET_VOL=0.35
     volumes:
-      - /home/konomut/.trading:/app/data # Mount the SQLite database volume
+      - /home/konomut/.trading:/app/data # Mount the SQLite database & dualmom_state.json volume
 
 volumes:
   sqlite_data:

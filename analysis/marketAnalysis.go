@@ -61,7 +61,7 @@ func NewMarketAnalyzer(analyzer MarketAnalyzer) *MarketAnalyzer {
 		analyzer.CorrelationPeriod = 30
 	}
 	if analyzer.NoiseFilterThreshold == 0 {
-		analyzer.NoiseFilterThreshold = 0.001
+		analyzer.NoiseFilterThreshold = 0.28
 	}
 	if analyzer.ConfidenceThreshold == 0 {
 		analyzer.ConfidenceThreshold = 0.6
@@ -185,7 +185,11 @@ func (ma *MarketAnalyzer) AnalyzeMarket(symbol string, candles []models.CandleSt
 		trendingScore += 0.4 * confidenceMultiplier
 	}
 
-	if atr > adaptiveThresholds.highVolatility {
+	atrPct := atr
+	if lastClose := candles[len(candles)-1].Close; lastClose > 0 {
+		atrPct = atr / lastClose
+	}
+	if atrPct > adaptiveThresholds.highVolatility {
 		chaoticScore += 2.4 * confidenceMultiplier
 	}
 	if fractalSignal == models.FractalSignalBreakout {
@@ -595,9 +599,9 @@ func (ma *MarketAnalyzer) calculateConfidenceMultiplier(priceActionQuality, nois
 
 	noiseDen := ma.NoiseFilterThreshold
 	if noiseDen <= 0 {
-		noiseDen = 0.001
+		noiseDen = 0.28
 	}
-	noiseAdjustment := math.Max(0.5, 1.0-(noiseLevel/noiseDen))
+	noiseAdjustment := math.Max(0.5, 1.0-(noiseLevel/(noiseDen*3.0)))
 	confidence *= noiseAdjustment
 
 	confidence *= 0.7 + momentumQuality*0.3
