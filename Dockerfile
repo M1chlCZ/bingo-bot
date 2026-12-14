@@ -13,8 +13,8 @@ RUN go mod download
 # Copy the rest of the application code
 COPY . .
 
-# Build the application
-RUN go build -o trading-bot .
+# Build the application (pure Go, no CGo required)
+RUN CGO_ENABLED=0 go build -o trading-bot .
 
 LABEL authors="m1chl"
 

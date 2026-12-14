@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"github.com/M1chlCZ/bingo-bot/logger"
 	"github.com/M1chlCZ/bingo-bot/models"
-	_ "github.com/mattn/go-sqlite3" // Import go-sqlite3 library
+	_ "modernc.org/sqlite" // Pure-Go SQLite driver (zero CGo)
 	"log"
 	"os"
 	"strings"
@@ -38,12 +38,13 @@ func InitDB() error {
 
 	logger.Infof("Initializing database at %s", dbPath)
 
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		logger.Infof("Error opening database: %v", err)
 		return err
 
 	}
+	_, _ = db.Exec("PRAGMA busy_timeout = 5000;")
 	if err := createBaseTables(db); err != nil {
 		return err
 	}
@@ -58,10 +59,11 @@ func InitDB() error {
 }
 
 func InitInMemory() error {
-	db, err := sql.Open("sqlite3", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return err
 	}
+	db.SetMaxOpenConns(1)
 
 	if err := createBaseTables(db); err != nil {
 		return err

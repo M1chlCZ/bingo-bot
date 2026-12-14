@@ -77,7 +77,7 @@ Backtested with `strategies/dualmom/backtest.go` over 5 years of `4h` Binance Sp
 ## Getting Started
 
 ### Prerequisites
-- **Go 1.25+** (CGo enabled for `go-sqlite3`)
+- **Go 1.25+** (pure Go build with `CGO_ENABLED=0`; uses `modernc.org/sqlite`, no C compiler required)
 - **Docker** and **Docker Compose** (recommended for 24/7 operation on Linux / Raspberry Pi)
 - A **Binance Spot API Key and Secret** (with `Enable Reading` and `Enable Spot & Margin Trading`, restricted to your server's IP)
 
