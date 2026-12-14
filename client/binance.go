@@ -94,7 +94,10 @@ func (b *BinanceClient) requestWorker() {
 		select {
 		case req = <-b.highPriorityQueue:
 		default:
-			req = <-b.normalQueue
+			select {
+			case req = <-b.highPriorityQueue:
+			case req = <-b.normalQueue:
+			}
 		}
 
 		if req.Do == nil && req.resultChan == nil {
