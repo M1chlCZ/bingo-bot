@@ -16,8 +16,10 @@ import (
 	"github.com/M1chlCZ/bingo-bot/config"
 	sqlite "github.com/M1chlCZ/bingo-bot/db"
 	"github.com/M1chlCZ/bingo-bot/errors"
+	"github.com/M1chlCZ/bingo-bot/interfaces"
 	"github.com/M1chlCZ/bingo-bot/logger"
 	"github.com/M1chlCZ/bingo-bot/metrics"
+	"github.com/M1chlCZ/bingo-bot/sentiment"
 	"github.com/M1chlCZ/bingo-bot/strategies/dualmom"
 	"github.com/M1chlCZ/bingo-bot/validation"
 	"github.com/joho/godotenv"
@@ -35,6 +37,23 @@ func envFloatOrDefault(key string, fallback float64) float64 {
 	return v
 }
 
+// assetFeedGate returns the optional AssetFeed mood gate for dualmom, or nil. It is off unless -assetfeed is given
+// or ASSETFEED_ENABLED is set; any problem with the setup is a warning and the bot runs without the gate.
+func assetFeedGate(flagEnabled bool) interfaces.SentimentGate {
+	settings := sentiment.AssetFeedSettingsFromEnv(os.Getenv)
+	settings.Enabled = settings.Enabled || flagEnabled
+	provider, err := settings.NewProvider()
+	if err != nil {
+		logger.Warnf("[ASSETFEED] %v; running without the sentiment gate", err)
+		return nil
+	}
+	if provider == nil {
+		return nil
+	}
+	logger.Infof("[ASSETFEED] sentiment gate on: new entries can be vetoed on a mentions spike with a sour mood")
+	return sentiment.NewMoodGate(provider)
+}
+
 func main() {
 
 	if cmd.HandleBacktestCommands(os.Args) {
@@ -45,6 +64,7 @@ func main() {
 	dryRunFlag := flag.Bool("dry-run", logger.EnvOrDefaultBool("DRY_RUN", false), "Dry-run paper trading mode for dualmom (simulates orders & PnL without touching Binance)")
 	dryRunBalFlag := flag.Float64("dry-run-balance", envFloatOrDefault("DRY_RUN_BALANCE", 500.0), "Virtual starting USDC balance for dry-run paper trading")
 	targetVolFlag := flag.Float64("target-vol", envFloatOrDefault("DUALMOM_TARGET_VOL", 0.35), "Annualized portfolio volatility target for dualmom (0.25-0.40)")
+	assetFeedFlag := flag.Bool("assetfeed", false, "Use AssetFeed daily mentions and mood to veto new dualmom entries (also ASSETFEED_ENABLED=true; key in ASSETFEED_API_KEY)")
 	statePathFlag := flag.String("state-path", logger.EnvOrDefault("DUALMOM_STATE_PATH", ""), "Optional path to dualmom state JSON")
 	logFlag := flag.String("log", logger.EnvOrDefault("LOG_LEVEL", "info"), "Log level")
 	colorFlag := flag.Bool("color", logger.EnvOrDefaultBool("COLOR_ENABLED", true), "Enable color?")
@@ -101,6 +121,7 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(*modeFlag), "dualmom") {
 		dmCfg := dualmom.DefaultConfig()
 		dmCfg.DryRun = *dryRunFlag
+		dmCfg.SentimentGate = assetFeedGate(*assetFeedFlag)
 		if *dryRunBalFlag > 0 {
 			dmCfg.DryRunBalance = *dryRunBalFlag
 		}

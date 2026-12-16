@@ -121,11 +121,28 @@ Backtested with `strategies/dualmom/backtest.go` over 5 years of `4h` Binance Sp
 | `-dry-run` | `DRY_RUN` | `false` | Paper trading mode: simulates orders and 0.10% fees without placing real Binance orders |
 | `-dry-run-balance` | `DRY_RUN_BALANCE` | `500` | Virtual starting USDC capital used when `DRY_RUN=true` |
 | `-target-vol` | `DUALMOM_TARGET_VOL` | `0.35` | Annualized portfolio volatility target (validated plateau: `0.25` conservative to `0.40` aggressive) |
+| `-assetfeed` | `ASSETFEED_ENABLED` | `false` | Optional AssetFeed sentiment gate for new dualmom entries (see below); needs `ASSETFEED_API_KEY` |
 | `-state-path` | `DUALMOM_STATE_PATH` | `/app/data/dualmom_state.json` or `./dualmom_state.json` | Path for persisted bot and paper portfolio state |
 | `-log` | `LOG_LEVEL` | `info` | Logging verbosity (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-color` | `COLOR_ENABLED` | `true` | Enable ANSI color output |
 
 For legacy `MultiTrading` configuration options, see [CONFIGURATION.md](CONFIGURATION.md).
+
+### Optional: AssetFeed sentiment gate
+
+Off by default. When switched on, `dualmom` reads daily mentions and mood for each coin from [AssetFeed](https://assetfeed.com/market-data/api) and skips a **new entry** when yesterday's mentions are at least twice their 14-day average and the mood index is 35 or lower. Held positions and exits are never touched.
+
+1. Get an API key at https://assetfeed.com/market-data/api.
+2. Put it in your environment or `.env` (never commit it): `ASSETFEED_API_KEY=...`. The key is read only from this variable.
+3. Switch the gate on with `ASSETFEED_ENABLED=true` or the `-assetfeed` flag.
+
+Good to know:
+
+- The key must be able to read at least 30 days of history: the gate asks for a window of about two weeks plus a margin, and the API serves history in fixed lengths (3, 7, 14, 30, 90, 180 or 365 days). A key that is not allowed to read a window gets HTTP 403 (`tier_restricted`); the bot logs the server's own message once a day and carries on without the veto.
+- The data is daily and covers finished UTC days only. Yesterday's data point may appear several hours after midnight UTC. Until it does, the bot logs one warning per day and the gate lets entries through (it never vetoes on data it does not have). The chart is asked for again at most once an hour until yesterday shows up.
+- An answer is kept in memory for as long as it contains the day the gate asks about, so after yesterday's point has arrived nothing more is requested until the next day starts. A request times out after 10 seconds.
+- If the API is down, slow, or refuses the key, the bot logs a warning and carries on without the veto; the same chart is not requested again within the hour. A day with no mood value (too few posts) never blocks.
+- Each coin needs two charts (mentions and index), so the number of requests grows with the size of the coin universe, and a restart fetches again. The default 25-coin universe makes a lot of requests, so check the request allowance of your key before enabling it.
 
 ---
 
@@ -189,7 +206,7 @@ bingo-bot/
 ├── logger/                 # Structured logger and env helpers
 ├── metrics/                # Periodic performance summary reporting
 ├── models/                 # Domain models (CandleStick, MarketState, ActiveTrade, etc.)
-├── sentiment/              # Causal daily sentiment replay provider and MoodGate
+├── sentiment/              # Causal daily sentiment replay provider, MoodGate and the optional AssetFeed provider
 ├── strategies/
 │   ├── dualmom/            # All-Regime 4h Volatility-Targeted Dual Momentum engine & backtester
 │   ├── compound.go         # Legacy multi-indicator compound strategy
