@@ -121,11 +121,27 @@ Backtested with `strategies/dualmom/backtest.go` over 5 years of `4h` Binance Sp
 | `-dry-run` | `DRY_RUN` | `false` | Paper trading mode: simulates orders and 0.10% fees without placing real Binance orders |
 | `-dry-run-balance` | `DRY_RUN_BALANCE` | `500` | Virtual starting USDC capital used when `DRY_RUN=true` |
 | `-target-vol` | `DUALMOM_TARGET_VOL` | `0.35` | Annualized portfolio volatility target (validated plateau: `0.25` conservative to `0.40` aggressive) |
+| `-assetfeed` | `ASSETFEED_ENABLED` | `false` | Optional AssetFeed sentiment gate for new dualmom entries (see below); needs `ASSETFEED_API_KEY` |
 | `-state-path` | `DUALMOM_STATE_PATH` | `/app/data/dualmom_state.json` or `./dualmom_state.json` | Path for persisted bot and paper portfolio state |
 | `-log` | `LOG_LEVEL` | `info` | Logging verbosity (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-color` | `COLOR_ENABLED` | `true` | Enable ANSI color output |
 
 For legacy `MultiTrading` configuration options, see [CONFIGURATION.md](CONFIGURATION.md).
+
+### Optional: AssetFeed sentiment gate
+
+Off by default. When switched on, `dualmom` reads daily mentions and mood for each coin from [AssetFeed](https://assetfeed.com/market-data/api) and skips a **new entry** when yesterday's mentions are at least twice their 14-day average and the mood index is 35 or lower. Held positions and exits are never touched.
+
+1. Get an API key at https://assetfeed.com/market-data/api.
+2. Put it in your environment or `.env` (never commit it): `ASSETFEED_API_KEY=...`. The key is read only from this variable.
+3. Switch the gate on with `ASSETFEED_ENABLED=true` or the `-assetfeed` flag.
+
+Good to know:
+
+- The data is daily. The current UTC day is still being counted, so it is never used; the gate reads finished days only.
+- Answers are cached in memory for 24 hours, and a request times out after 10 seconds.
+- If the API is down, slow, out of credits, or the key is wrong, the bot logs a warning and carries on without the veto; the service is tried again after 15 minutes. A day with no mood value (too few posts) never blocks.
+- Each coin costs two requests a day (mentions and index), and a restart fetches again. The default 25-coin universe can use up a small plan quickly, so check your plan's credits before enabling it.
 
 ---
 
@@ -189,7 +205,7 @@ bingo-bot/
 ├── logger/                 # Structured logger and env helpers
 ├── metrics/                # Periodic performance summary reporting
 ├── models/                 # Domain models (CandleStick, MarketState, ActiveTrade, etc.)
-├── sentiment/              # Causal daily sentiment replay provider and MoodGate
+├── sentiment/              # Causal daily sentiment replay provider, MoodGate and the optional AssetFeed provider
 ├── strategies/
 │   ├── dualmom/            # All-Regime 4h Volatility-Targeted Dual Momentum engine & backtester
 │   ├── compound.go         # Legacy multi-indicator compound strategy

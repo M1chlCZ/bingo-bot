@@ -1,5 +1,6 @@
-// Package sentiment holds the daily mood data a strategy may consult before it opens a position. It has no network
-// code: readings come from a Provider, and the only one here replays a CSV file.
+// Package sentiment holds the daily mood data a strategy may consult before it opens a position. Readings come from a
+// Provider: a CSV replay for backtests, or the optional AssetFeed provider (assetfeed.go), which is the only code here
+// that uses the network and is off unless it is switched on.
 package sentiment
 
 import (
