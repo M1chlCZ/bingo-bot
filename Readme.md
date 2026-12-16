@@ -138,10 +138,11 @@ Off by default. When switched on, `dualmom` reads daily mentions and mood for ea
 
 Good to know:
 
-- The data is daily. The current UTC day is still being counted, so it is never used; the gate reads finished days only.
-- Answers are cached in memory for 24 hours, and a request times out after 10 seconds.
-- If the API is down, slow, out of credits, or the key is wrong, the bot logs a warning and carries on without the veto; the service is tried again after 15 minutes. A day with no mood value (too few posts) never blocks.
-- Each coin costs two requests a day (mentions and index), and a restart fetches again. The default 25-coin universe can use up a small plan quickly, so check your plan's credits before enabling it.
+- The key must be able to read at least 30 days of history: the gate asks for a window of about two weeks plus a margin, and the API serves history in fixed lengths (3, 7, 14, 30, 90, 180 or 365 days). A key that is not allowed to read a window gets HTTP 403 (`tier_restricted`); the bot logs the server's own message once a day and carries on without the veto.
+- The data is daily and covers finished UTC days only. Yesterday's data point may appear several hours after midnight UTC. Until it does, the bot logs one warning per day and the gate lets entries through (it never vetoes on data it does not have). The chart is asked for again at most once an hour until yesterday shows up.
+- An answer is kept in memory for as long as it contains the day the gate asks about, so after yesterday's point has arrived nothing more is requested until the next day starts. A request times out after 10 seconds.
+- If the API is down, slow, or refuses the key, the bot logs a warning and carries on without the veto; the same chart is not requested again within the hour. A day with no mood value (too few posts) never blocks.
+- Each coin needs two charts (mentions and index), so the number of requests grows with the size of the coin universe, and a restart fetches again. The default 25-coin universe makes a lot of requests, so check the request allowance of your key before enabling it.
 
 ---
 
