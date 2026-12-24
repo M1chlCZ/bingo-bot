@@ -31,13 +31,16 @@ const (
 	assetFeedEndpoint = "https://api.assetfeed.com/api/v2/get_chart_data"
 
 	defaultAssetFeedTimeout = 10 * time.Second
-	// refetchInterval is the shortest time between two requests for the same chart. An answer is reused for as long as it
-	// contains the day that was asked for; when it does not (yesterday is published some hours after midnight UTC), the
-	// chart is asked for again, but never more often than this.
-	refetchInterval = time.Hour
+	// historyDays is the window asked for, every time. Longer windows depend on the key, so none is asked for.
+	historyDays = 7
+	// maxDataAge is how many days before today the newest published day may be before it counts as late.
+	maxDataAge = 2
+	// recheckInterval is the shortest time between two requests for the same chart on one UTC day. An answer with
+	// recent enough data is reused until that day ends.
+	recheckInterval = 6 * time.Hour
 	// retryAfterFailure is how long the whole service is left alone after the connection or the service failed.
 	retryAfterFailure = 15 * time.Minute
-	// retryAfterAssetError is how long one asset is left alone after the service answered about it with an error.
+	// retryAfterAssetError is how long one chart is left alone after the service answered about it with an error.
 	retryAfterAssetError = 24 * time.Hour
 
 	maxResponseBytes = 1 << 20
@@ -47,9 +50,6 @@ const (
 
 	dayLayout = "2006-01-02"
 )
-
-// windows are the history lengths the API accepts for days, smallest first.
-var windows = []int{3, 7, 14, 30, 90, 180, 365}
 
 // quoteAssets are stripped from the end of a trading pair to get the asset the posts are about.
 var quoteAssets = []string{"FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USDP", "EURI", "DAI", "EUR", "GBP", "TRY", "RUB", "BRL", "UAH"}
@@ -96,7 +96,7 @@ type ChartQuery struct {
 	Class      string // crypto, stock, etf, forex or commodity
 	Identifier string // BTC, AAPL
 	Kind       string // mentions or index
-	Days       int    // 3, 7, 14, 30, 90, 180 or 365
+	Days       int    // the provider always asks for 7
 }
 
 // ChartPoint is one UTC day of a series. Value is NaN when the API sent null.
@@ -130,6 +130,16 @@ type tierRestrictedError struct{ err error }
 
 func (e *tierRestrictedError) Error() string { return e.err.Error() }
 func (e *tierRestrictedError) Unwrap() error { return e.err }
+
+// quotaError is the answer of a key with no requests left (HTTP 429, code credits_exhausted or insufficient_credits).
+// Nothing is asked until resetsAt.
+type quotaError struct {
+	err      error
+	resetsAt time.Time
+}
+
+func (e *quotaError) Error() string { return e.err.Error() }
+func (e *quotaError) Unwrap() error { return e.err }
 
 // HTTPChartClient calls the AssetFeed API with the standard library only.
 type HTTPChartClient struct {
@@ -191,9 +201,11 @@ func (c *HTTPChartClient) Chart(ctx context.Context, q ChartQuery) (Chart, error
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		code, message := parseAPIError(errBody)
+		code, message, resetsAt := parseAPIError(errBody)
 		failure := statusError(resp.StatusCode, code, message)
 		switch {
+		case resp.StatusCode == http.StatusTooManyRequests && (code == "credits_exhausted" || code == "insufficient_credits"):
+			return Chart{}, &quotaError{err: failure, resetsAt: resetsAt}
 		case resp.StatusCode == http.StatusForbidden && code == "tier_restricted":
 			return Chart{}, &tierRestrictedError{err: failure}
 		case resp.StatusCode >= 500, resp.StatusCode == http.StatusTooManyRequests,
@@ -210,18 +222,22 @@ func (c *HTTPChartClient) Chart(ctx context.Context, q ChartQuery) (Chart, error
 	return parseChart(body)
 }
 
-// parseAPIError reads error.code and error.message from an error answer. Both are empty when the body is anything else.
-func parseAPIError(body []byte) (code, message string) {
+// parseAPIError reads error.code, error.message and error.resets_at from an error answer. All are empty when the body
+// is anything else.
+func parseAPIError(body []byte) (code, message string, resetsAt time.Time) {
 	var parsed struct {
 		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Code     string `json:"code"`
+			Message  string `json:"message"`
+			ResetsAt string `json:"resets_at"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &parsed) != nil {
-		return "", ""
+		return "", "", time.Time{}
 	}
-	return strings.TrimSpace(parsed.Error.Code), cleanMessage(parsed.Error.Message)
+	// A missing or unreadable resets_at stays the zero time.
+	resetsAt, _ = time.Parse(time.RFC3339, parsed.Error.ResetsAt)
+	return strings.TrimSpace(parsed.Error.Code), cleanMessage(parsed.Error.Message), resetsAt
 }
 
 // cleanMessage keeps a server message as it is, except that control characters (a new line would split a log entry)
@@ -282,18 +298,20 @@ func parseChart(body []byte) (Chart, error) {
 }
 
 type cacheEntry struct {
-	points []ChartPoint
+	points  []ChartPoint
+	fetched time.Time
 }
 
-// has reports whether the answer contains the day, whatever its value is.
-func (e cacheEntry) has(day time.Time) bool {
-	i := sort.Search(len(e.points), func(i int) bool { return !e.points[i].Date.Before(day) })
-	return i < len(e.points) && e.points[i].Date.Equal(day)
+// current reports whether the answer was fetched on the UTC day of now and its newest day is not late.
+func (e cacheEntry) current(now time.Time) bool {
+	today := now.Truncate(24 * time.Hour)
+	return len(e.points) > 0 && e.fetched.Truncate(24*time.Hour).Equal(today) &&
+		!e.points[len(e.points)-1].Date.Before(today.AddDate(0, 0, -maxDataAge))
 }
 
-// AssetFeedProvider serves daily readings from a ChartClient. An answer is kept for as long as it contains the day that
-// is asked for; when it does not, the chart is requested again, at most once an hour. It throws away the day that is
-// still in progress, and on any failure logs a warning and returns nothing instead of blocking the caller.
+// AssetFeedProvider serves daily readings from a ChartClient. It always asks for historyDays days and keeps an answer
+// until the UTC day ends, or for recheckInterval when the newest day in it is late. It throws away the day that is still
+// in progress, and on any failure logs a warning and returns nothing instead of blocking the caller.
 type AssetFeedProvider struct {
 	client ChartClient
 	now    func() time.Time
@@ -306,6 +324,14 @@ type AssetFeedProvider struct {
 	pausedUntil time.Time
 	// warnedOn is the UTC calendar day on which each kind of warning was last logged; see warnDaily.
 	warnedOn map[string]string
+}
+
+// NewAssetFeedGate is the mood gate for live use with AssetFeed. It judges the newest published day, yesterday or the
+// day before, against up to 6 days before it (at least 3 with a value), which fits in a 7-day answer.
+func NewAssetFeedGate(provider Provider) *MoodGate {
+	gate := NewMoodGate(provider)
+	gate.LookbackDays, gate.MinHistoryDays, gate.MaxStaleDays = 6, 3, 1
+	return gate
 }
 
 // NewAssetFeedProvider wraps client. Use AssetFeedSettings.NewProvider to build one from the environment.
@@ -323,6 +349,16 @@ func NewAssetFeedProvider(client ChartClient) *AssetFeedProvider {
 
 // Readings implements Provider. Only pairs that map to a crypto asset (BTCUSDC -> BTC) are served.
 func (p *AssetFeedProvider) Readings(pair string, day time.Time, n int) []Reading {
+	return p.readings(pair, day, n, true)
+}
+
+// MentionReadings is Readings without the index, at half the requests. MoodGate asks for the index only after the
+// mentions have spiked.
+func (p *AssetFeedProvider) MentionReadings(pair string, day time.Time, n int) []Reading {
+	return p.readings(pair, day, n, false)
+}
+
+func (p *AssetFeedProvider) readings(pair string, day time.Time, n int, withIndex bool) []Reading {
 	if p == nil || p.client == nil || n <= 0 {
 		return nil
 	}
@@ -331,18 +367,20 @@ func (p *AssetFeedProvider) Readings(pair string, day time.Time, n int) []Readin
 		return nil
 	}
 	day = day.UTC().Truncate(24 * time.Hour)
-	days, ok := windowFor(p.now().UTC(), day, n)
-	if !ok {
+	// Nothing older than this can be in an answer, so there is nothing to ask for.
+	if day.Before(p.now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -(historyDays + maxDataAge))) {
 		return nil
 	}
 
-	mentions, ok := p.series(asset, "mentions", days, day)
+	mentions, ok := p.series(asset, "mentions")
 	if !ok {
 		return nil
 	}
-	index, ok := p.series(asset, "index", days, day)
-	if !ok {
-		return nil
+	var index []ChartPoint
+	if withIndex {
+		if index, ok = p.series(asset, "index"); !ok {
+			return nil
+		}
 	}
 
 	out := mergeReadings(mentions, index, day.AddDate(0, 0, -(n-1)), day)
@@ -384,20 +422,21 @@ func mergeReadings(mentions, index []ChartPoint, from, to time.Time) []Reading {
 
 // series returns the finished days of one chart. ok is false when there is nothing usable, not even an old copy.
 //
-// A cached answer is used only if it contains the asked day. Otherwise the chart is requested again, but not more than
-// once per refetchInterval, so a day that the API has not published yet costs one request an hour; until it is
-// there, the older answer is returned and the gate finds no reading for that day and lets the entry through.
-func (p *AssetFeedProvider) series(asset, kind string, days int, day time.Time) ([]ChartPoint, bool) {
-	key := fmt.Sprintf("%s|%s|%d", asset, kind, days)
+// A current answer is reused. Otherwise the chart is requested again, but not more than once per recheckInterval on one
+// UTC day; until then the older answer is returned.
+func (p *AssetFeedProvider) series(asset, kind string) ([]ChartPoint, bool) {
+	key := asset + "|" + kind
 	now := p.now().UTC()
+	today := now.Truncate(24 * time.Hour)
 
 	p.mu.Lock()
 	entry, have := p.cache[key]
-	if have && entry.has(day) {
+	if have && entry.current(now) {
 		p.mu.Unlock()
 		return entry.points, true
 	}
-	if last, asked := p.lastRequest[key]; (asked && now.Sub(last) < refetchInterval) ||
+	last, asked := p.lastRequest[key]
+	if (asked && last.Truncate(24*time.Hour).Equal(today) && now.Sub(last) < recheckInterval) ||
 		now.Before(p.pausedUntil) || now.Before(p.failedUntil[key]) {
 		p.mu.Unlock()
 		return entry.points, have
@@ -405,19 +444,25 @@ func (p *AssetFeedProvider) series(asset, kind string, days int, day time.Time) 
 	p.lastRequest[key] = now
 	p.mu.Unlock()
 
-	chart, err := p.client.Chart(context.Background(), ChartQuery{Class: "crypto", Identifier: asset, Kind: kind, Days: days})
+	chart, err := p.client.Chart(context.Background(), ChartQuery{Class: "crypto", Identifier: asset, Kind: kind, Days: historyDays})
 	if err == nil && len(chart.Points) == 0 {
 		err = errors.New("answer has no points")
 	}
 	if err != nil {
 		var service *serviceError
 		var restricted *tierRestrictedError
+		var quota *quotaError
 		p.mu.Lock()
 		switch {
+		case errors.As(err, &quota):
+			p.pausedUntil = quota.resetsAt
+			if !quota.resetsAt.After(now) {
+				p.pausedUntil = now.Add(retryAfterAssetError)
+			}
 		case errors.As(err, &service):
 			p.pausedUntil = now.Add(retryAfterFailure)
 		case errors.As(err, &restricted):
-			// Asked again after refetchInterval: the key may be given more access in the meantime.
+			p.failedUntil[key] = now.Add(retryAfterAssetError)
 		default:
 			p.failedUntil[key] = now.Add(retryAfterAssetError)
 		}
@@ -432,26 +477,25 @@ func (p *AssetFeedProvider) series(asset, kind string, days int, day time.Time) 
 	}
 
 	// The API sends finished days only; should it ever send the UTC day that is still being counted, it is not used.
-	today := now.Truncate(24 * time.Hour)
 	finished := make([]ChartPoint, 0, len(chart.Points))
 	for _, point := range chart.Points {
 		if point.Date.Before(today) {
 			finished = append(finished, point)
 		}
 	}
-	fresh := cacheEntry{points: finished}
+	fresh := cacheEntry{points: finished, fetched: now}
 	p.mu.Lock()
 	p.cache[key] = fresh
 	delete(p.failedUntil, key)
 	p.mu.Unlock()
 
-	if !fresh.has(day) {
+	if !fresh.current(now) {
 		newest := "none"
 		if len(finished) > 0 {
 			newest = finished[len(finished)-1].Date.Format(dayLayout)
 		}
-		p.warnDaily("missing", now, "[ASSETFEED] data for %s is not published yet (%s %s, newest day %s); entries are not vetoed until it is, checking again within the hour",
-			day.Format(dayLayout), asset, kind, newest)
+		p.warnDaily("late", now, "[ASSETFEED] data is late (%s %s, newest day %s); entries are not vetoed until newer data arrives",
+			asset, kind, newest)
 	}
 	return finished, true
 }
@@ -467,23 +511,6 @@ func (p *AssetFeedProvider) warnDaily(topic string, now time.Time, format string
 	p.warnedOn[topic] = today
 	p.mu.Unlock()
 	p.warn(format, args...)
-}
-
-// windowFor picks the smallest days value the API accepts that reaches back n days from day. It counts the day in
-// progress as well, which leaves room for the newest finished day being the day before yesterday while the data is
-// late. ok is false when even the longest window is too short.
-func windowFor(now, day time.Time, n int) (int, bool) {
-	age := int(now.Truncate(24*time.Hour).Sub(day) / (24 * time.Hour))
-	if age < 0 {
-		age = 0
-	}
-	need := age + n
-	for _, window := range windows {
-		if need <= window {
-			return window, true
-		}
-	}
-	return 0, false
 }
 
 // baseAsset turns a trading pair into the asset it is about: BTCUSDC -> BTC. It returns "" when the pair has no

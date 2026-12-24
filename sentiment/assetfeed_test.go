@@ -140,7 +140,7 @@ func TestReadingsMergeMentionsAndIndexAndAskForCryptoDaily(t *testing.T) {
 		t.Fatalf("want one request per kind, got %d", h.client.callCount())
 	}
 	for _, q := range h.client.calls {
-		if q.Class != "crypto" || q.Identifier != "BTC" || q.Days != 30 {
+		if q.Class != "crypto" || q.Identifier != "BTC" || q.Days != 7 {
 			t.Errorf("unexpected query %+v", q)
 		}
 	}
@@ -243,15 +243,15 @@ func TestNetworkErrorFailsOpenWarnsAndDoesNotRetryAtOnce(t *testing.T) {
 		t.Fatalf("a down service must be asked once, then left alone for a while; got %d requests", h.client.callCount())
 	}
 
-	// The same chart is not asked for again within the hour, even though the pause for the service is shorter.
+	// The same chart is not asked for again for some hours, even though the pause for the service is shorter.
 	h.now = h.now.Add(retryAfterFailure + time.Minute)
 	gate.BlocksEntry("BTCUSDC", at.Add(retryAfterFailure+time.Minute))
 	if h.client.callCount() != 1 {
-		t.Fatalf("the same chart must wait for the hourly interval, got %d requests", h.client.callCount())
+		t.Fatalf("the same chart must wait for the recheck interval, got %d requests", h.client.callCount())
 	}
 
-	h.now = h.now.Add(refetchInterval)
-	gate.BlocksEntry("BTCUSDC", at.Add(retryAfterFailure+refetchInterval+time.Minute))
+	h.now = h.now.Add(recheckInterval)
+	gate.BlocksEntry("BTCUSDC", at.Add(retryAfterFailure+recheckInterval+time.Minute))
 	if h.client.callCount() < 2 {
 		t.Fatal("after the pause the service must be tried again")
 	}
@@ -292,41 +292,6 @@ func TestAnEmptyOrUnsuccessfulAnswerFailsOpen(t *testing.T) {
 	}
 }
 
-func TestAnswerIsCachedForADay(t *testing.T) {
-	h := newHarness(steadyFeed("2026-12-09"))
-	h.provider.Readings("BTCUSDC", day("2026-12-09"), 15)
-	h.now = h.now.Add(10 * time.Hour) // 18:00 the same day: still yesterday's data
-	h.provider.Readings("BTCUSDC", day("2026-12-09"), 15)
-	h.provider.Readings("BTCUSDC", day("2026-12-09"), 20) // same 30-day window, same cached answer
-	if h.client.callCount() != 2 {
-		t.Fatalf("want 2 requests (mentions, index) for the whole day, got %d", h.client.callCount())
-	}
-}
-
-func TestAnswerIsServedFromCacheAsLongAsItHasTheDay(t *testing.T) {
-	h := newHarness(steadyFeed("2026-12-09"))
-	h.provider.Readings("BTCUSDC", day("2026-12-09"), 15)
-	h.now = h.now.Add(30 * time.Hour) // no time limit of its own: what counts is that the asked day is in the answer
-	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 15); len(got) != 15 {
-		t.Fatalf("want 15 readings from the cache, got %d", len(got))
-	}
-	if h.client.callCount() != 2 {
-		t.Fatalf("a cached answer that has the day must not be requested again, got %d requests", h.client.callCount())
-	}
-}
-
-func TestCacheFromBeforeTheAskedDayEndedIsNotReused(t *testing.T) {
-	h := newHarness(steadyFeed("2026-12-09"))
-	h.now = time.Date(2026, 12, 10, 23, 0, 0, 0, time.UTC)
-	h.provider.Readings("BTCUSDC", day("2026-12-09"), 15)
-	// An hour later the 10th is finished; the entry fetched at 23:00 cannot contain it.
-	h.now = time.Date(2026, 12, 11, 0, 0, 20, 0, time.UTC)
-	h.provider.Readings("BTCUSDC", day("2026-12-10"), 15)
-	if h.client.callCount() != 4 {
-		t.Fatalf("want a refetch once the new day is finished, got %d requests", h.client.callCount())
-	}
-}
-
 func TestStaleDataIsKeptWhenARefreshFails(t *testing.T) {
 	failing := false
 	h := newHarness(func(q ChartQuery) (Chart, error) {
@@ -346,147 +311,6 @@ func TestStaleDataIsKeptWhenARefreshFails(t *testing.T) {
 	}
 	if len(h.warnings) == 0 {
 		t.Fatal("the failed refresh must be reported")
-	}
-}
-
-// publishingFeed behaves like the API: it sends exactly q.Days finished days. Until 07:00 UTC the newest of them is the
-// day before yesterday; from 07:00 it is yesterday, and that day is a mentions spike with a sour mood.
-func publishingFeed(h **harness) func(ChartQuery) (Chart, error) {
-	return func(q ChartQuery) (Chart, error) {
-		now := (*h).now
-		today := now.Truncate(24 * time.Hour)
-		newest := today.AddDate(0, 0, -2)
-		if now.Sub(today) >= 7*time.Hour {
-			newest = today.AddDate(0, 0, -1)
-		}
-		spike := today.AddDate(0, 0, -1)
-		points := make([]ChartPoint, 0, q.Days)
-		for i := 0; i < q.Days; i++ {
-			date := newest.AddDate(0, 0, -(q.Days - 1 - i))
-			value := 1000.0
-			if q.Kind == "index" {
-				value = 55
-			}
-			if date.Equal(spike) {
-				if q.Kind == "index" {
-					value = 30
-				} else {
-					value = 2500
-				}
-			}
-			points = append(points, ChartPoint{Date: date, Value: value})
-		}
-		return Chart{Points: points}, nil
-	}
-}
-
-func TestYesterdayThatIsNotPublishedYetIsAskedAgainHourlyUntilItIsThere(t *testing.T) {
-	var h *harness
-	h = newHarness(publishingFeed(&h))
-	gate := NewMoodGate(h.provider)
-	at := func(hour, minute int) time.Time {
-		h.now = time.Date(2026, 12, 11, hour, minute, 0, 0, time.UTC)
-		return h.now
-	}
-	check := func(when time.Time, wantBlocked bool, wantRequests int) {
-		t.Helper()
-		blocked, reason := gate.BlocksEntry("BTCUSDC", when)
-		if blocked != wantBlocked {
-			t.Fatalf("at %s: blocked=%v (%q), want %v", when.Format("15:04"), blocked, reason, wantBlocked)
-		}
-		if got := h.client.callCount(); got != wantRequests {
-			t.Fatalf("at %s: %d requests, want %d", when.Format("15:04"), got, wantRequests)
-		}
-	}
-
-	check(at(0, 30), false, 2) // yesterday (the 10th) is not in the answer yet: the entry goes through
-	check(at(0, 45), false, 2) // asked 15 minutes ago: not asked again
-	check(at(1, 29), false, 2)
-	check(at(1, 31), false, 4) // an hour has passed
-	check(at(6, 59), false, 6)
-	check(at(7, 0), false, 6) // published at 07:00, but the last request was at 06:59
-	check(at(7, 59), true, 8) // the 10th is there now and the filter fires
-	check(at(12, 0), true, 8) // served from the cache: the day is in it
-	check(at(23, 59), true, 8)
-
-	if len(h.warnings) != 1 || !strings.Contains(h.warnings[0], "2026-12-10") {
-		t.Fatalf("want exactly one warning, about the 10th, got %v", h.warnings)
-	}
-	for _, request := range h.client.calls {
-		if request.Days != 30 {
-			t.Fatalf("unexpected window: %+v", request)
-		}
-	}
-}
-
-func TestMissingDayWarnsOncePerCalendarDay(t *testing.T) {
-	var h *harness
-	h = newHarness(publishingFeed(&h))
-	gate := NewMoodGate(h.provider)
-	for _, pair := range []string{"BTCUSDC", "ETHUSDC", "SOLUSDC"} {
-		for hour := 0; hour < 7; hour++ {
-			h.now = time.Date(2026, 12, 11, hour, 15, 0, 0, time.UTC)
-			gate.BlocksEntry(pair, h.now)
-		}
-	}
-	if len(h.warnings) != 1 {
-		t.Fatalf("want one warning for the whole day, got %d: %v", len(h.warnings), h.warnings)
-	}
-
-	// The data of the 10th arrives, then the next day starts without the 11th.
-	h.now = time.Date(2026, 12, 11, 7, 30, 0, 0, time.UTC)
-	gate.BlocksEntry("BTCUSDC", h.now)
-	h.now = time.Date(2026, 12, 12, 0, 30, 0, 0, time.UTC)
-	gate.BlocksEntry("BTCUSDC", h.now)
-	gate.BlocksEntry("ETHUSDC", h.now)
-	if len(h.warnings) != 2 || !strings.Contains(h.warnings[1], "2026-12-11") {
-		t.Fatalf("want a second warning, about the 11th, got %v", h.warnings)
-	}
-}
-
-func TestNewestDayCanBeTheDayBeforeYesterdayAndTheWindowStillCoversTheRange(t *testing.T) {
-	var h *harness
-	h = newHarness(publishingFeed(&h))
-	h.now = time.Date(2026, 12, 11, 7, 30, 0, 0, time.UTC)
-	got := h.provider.Readings("BTCUSDC", day("2026-12-10"), 15)
-	if len(got) != 15 {
-		t.Fatalf("want 15 readings, got %d", len(got))
-	}
-	// Late data: the newest day is the 9th and the 10th is asked for. The reading is simply not there.
-	h = newHarness(publishingFeed(&h))
-	h.now = time.Date(2026, 12, 11, 3, 0, 0, 0, time.UTC)
-	got = h.provider.Readings("BTCUSDC", day("2026-12-10"), 15)
-	if len(got) != 14 || !got[len(got)-1].Day.Equal(day("2026-12-09")) {
-		t.Fatalf("want 14 readings ending on the 9th, got %d", len(got))
-	}
-}
-
-func TestRequestAsksForTheSmallestWindowThatCoversTheRange(t *testing.T) {
-	cases := []struct {
-		asked string
-		n     int
-		want  int
-	}{
-		{"2026-12-09", 1, 3},
-		{"2026-12-09", 2, 3},
-		{"2026-12-09", 3, 7},   // 1 unfinished + 3
-		{"2026-12-09", 13, 14}, //
-		{"2026-12-09", 15, 30}, // the mood gate default
-		{"2026-12-09", 60, 90}, //
-		{"2026-12-09", 100, 180},
-		{"2026-12-09", 200, 365},
-	}
-	for _, c := range cases {
-		h := newHarness(steadyFeed(c.asked))
-		h.provider.Readings("BTCUSDC", day(c.asked), c.n)
-		if h.client.callCount() == 0 || h.client.calls[0].Days != c.want {
-			t.Errorf("n=%d: want days=%d, got %+v", c.n, c.want, h.client.calls)
-		}
-	}
-	// A request the API cannot serve (more than a year back) is a plain miss.
-	h := newHarness(steadyFeed("2026-12-09"))
-	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 400); got != nil || h.client.callCount() != 0 {
-		t.Fatalf("want nil without a request, got %v after %d requests", got, h.client.callCount())
 	}
 }
 
@@ -645,27 +469,25 @@ func TestOtherErrorAnswersKeepTheirMessageToo(t *testing.T) {
 }
 
 func TestTierRestrictedIsLoggedOnceADayWithTheServerMessageAndDoesNotPauseOtherCharts(t *testing.T) {
-	const message = "This key can read the last 30 days. Longer ranges need a higher level."
+	const message = "This key cannot read this chart."
 	h := newHarness(nil)
 	client := clientWith(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.Query().Get("days") != "30" {
+		if r.URL.Query().Get("identifier") != "BTC" {
 			return respond(403, `{"success":false,"error":{"code":"tier_restricted","message":"`+message+`"}}`), nil
 		}
 		return respond(200, `{"success":true,"data":{"series":[{"date":"2026-12-09","value":5}]}}`), nil
 	})
 	h.client.respond = func(q ChartQuery) (Chart, error) { return client.Chart(context.Background(), q) }
 
-	// 60 days back needs the 90-day window, which this key may not read.
-	for _, pair := range []string{"BTCUSDC", "ETHUSDC", "SOLUSDC"} {
-		if got := h.provider.Readings(pair, day("2026-12-09"), 60); got != nil {
+	for _, pair := range []string{"ETHUSDC", "SOLUSDC"} {
+		if got := h.provider.Readings(pair, day("2026-12-09"), 7); got != nil {
 			t.Fatalf("%s: want no data, got %v", pair, got)
 		}
 	}
 	if len(h.warnings) != 1 || !strings.Contains(h.warnings[0], message) {
 		t.Fatalf("want one warning with the server's message, got %v", h.warnings)
 	}
-	// The 30-day window is allowed and is not held up by the refusals.
-	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 15); len(got) != 1 {
+	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 7); len(got) != 1 {
 		t.Fatalf("a chart the key may read must still be served, got %v", got)
 	}
 	if len(h.warnings) != 1 {
@@ -674,7 +496,7 @@ func TestTierRestrictedIsLoggedOnceADayWithTheServerMessageAndDoesNotPauseOtherC
 
 	// The next day the same refusal is reported again.
 	h.now = h.now.Add(24 * time.Hour)
-	h.provider.Readings("BTCUSDC", day("2026-12-10"), 60)
+	h.provider.Readings("ETHUSDC", day("2026-12-10"), 7)
 	if len(h.warnings) != 2 || !strings.Contains(h.warnings[1], message) {
 		t.Fatalf("want the warning again on the next day, got %v", h.warnings)
 	}
@@ -706,5 +528,155 @@ func TestHTTPClientGivesUpAtTheTimeout(t *testing.T) {
 func TestHTTPClientNeedsAKey(t *testing.T) {
 	if _, err := NewHTTPChartClient("  ", time.Second); err == nil {
 		t.Fatal("an empty key must be refused")
+	}
+}
+
+// freeKey behaves like the API with a free key: a window longer than 7 days is refused, an answer holds exactly q.Days
+// days and the newest is *newest. The newest day is a mentions spike (2500 against 1000) with the given index.
+func freeKey(newest *string, index float64) func(ChartQuery) (Chart, error) {
+	return func(q ChartQuery) (Chart, error) {
+		if q.Days > 7 {
+			return Chart{}, &tierRestrictedError{err: errors.New("HTTP 403 tier_restricted")}
+		}
+		return chartEnding(*newest, q.Days, func(i int) float64 {
+			if q.Kind == "index" {
+				if i == q.Days-1 {
+					return index
+				}
+				return 55
+			}
+			if i == q.Days-1 {
+				return 2500
+			}
+			return 1000
+		}), nil
+	}
+}
+
+func TestSevenDaysEndingTheDayBeforeYesterdayCanBlock(t *testing.T) {
+	newest := "2026-12-08" // the clock says 2026-12-10
+	h := newHarness(freeKey(&newest, 30))
+	blocked, reason := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now)
+	if !blocked || !strings.Contains(reason, "2026-12-08") || !strings.Contains(reason, "6-day average") {
+		t.Fatalf("want a block about the 8th against 6 days, got %v %q (%v)", blocked, reason, h.warnings)
+	}
+	if len(h.client.calls) != 2 || h.client.calls[0].Days != 7 || h.client.calls[1].Days != 7 {
+		t.Fatalf("want two requests of 7 days, got %+v", h.client.calls)
+	}
+}
+
+func TestSevenDaysEndingYesterdayCanBlock(t *testing.T) {
+	newest := "2026-12-09"
+	h := newHarness(freeKey(&newest, 30))
+	if blocked, _ := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now); !blocked {
+		t.Fatalf("want a block, warnings %v", h.warnings)
+	}
+}
+
+func TestADayOlderThanTheDayBeforeYesterdayNeverBlocks(t *testing.T) {
+	newest := "2026-12-07"
+	h := newHarness(freeKey(&newest, 30))
+	if blocked, reason := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now); blocked {
+		t.Fatalf("an old spike must not block: %q", reason)
+	}
+}
+
+func TestTheIndexIsOnlyAskedForWhenMentionsSpike(t *testing.T) {
+	h := newHarness(steadyFeed("2026-12-08"))
+	if blocked, _ := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now); blocked {
+		t.Fatal("a quiet day must not block")
+	}
+	if len(h.client.calls) != 1 || h.client.calls[0].Kind != "mentions" {
+		t.Fatalf("want the mentions chart only, got %+v", h.client.calls)
+	}
+}
+
+func TestANewestDayWithoutAnIndexDoesNotBlock(t *testing.T) {
+	newest := "2026-12-08"
+	h := newHarness(freeKey(&newest, math.NaN()))
+	if blocked, reason := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now); blocked {
+		t.Fatalf("a missing index is not zero: %q", reason)
+	}
+}
+
+func TestAnswerIsReusedForTheRestOfTheUTCDay(t *testing.T) {
+	newest := "2026-12-08"
+	h := newHarness(freeKey(&newest, 30))
+	gate := NewAssetFeedGate(h.provider)
+	for hour := 0; hour < 24; hour++ {
+		h.now = time.Date(2026, 12, 10, hour, 5, 0, 0, time.UTC)
+		if blocked, _ := gate.BlocksEntry("BTCUSDC", h.now); !blocked {
+			t.Fatalf("hour %d: want a block", hour)
+		}
+	}
+	if h.client.callCount() != 2 {
+		t.Fatalf("want 2 requests for the whole day, got %d", h.client.callCount())
+	}
+	newest = "2026-12-09"
+	h.now = time.Date(2026, 12, 11, 0, 5, 0, 0, time.UTC)
+	gate.BlocksEntry("BTCUSDC", h.now)
+	if h.client.callCount() != 4 {
+		t.Fatalf("want a refetch on the next day, got %d requests", h.client.callCount())
+	}
+}
+
+func TestLateDataIsAskedAgainAfterSomeHoursOnly(t *testing.T) {
+	newest := "2026-12-07"
+	h := newHarness(freeKey(&newest, 30))
+	gate := NewAssetFeedGate(h.provider)
+	for hour := 0; hour < 24; hour++ {
+		h.now = time.Date(2026, 12, 10, hour, 5, 0, 0, time.UTC)
+		gate.BlocksEntry("BTCUSDC", h.now)
+	}
+	if h.client.callCount() != 4 { // 00:05, 06:05, 12:05, 18:05
+		t.Fatalf("want 4 requests in a day of late data, got %d", h.client.callCount())
+	}
+	if len(h.warnings) != 1 || !strings.Contains(h.warnings[0], "2026-12-07") {
+		t.Fatalf("want one warning naming the newest day, got %v", h.warnings)
+	}
+}
+
+func TestARefusedWindowIsNotAskedAgainThatDay(t *testing.T) {
+	h := newHarness(func(ChartQuery) (Chart, error) {
+		return Chart{}, &tierRestrictedError{err: errors.New("HTTP 403 tier_restricted")}
+	})
+	gate := NewAssetFeedGate(h.provider)
+	for hour := 8; hour < 24; hour++ {
+		h.now = time.Date(2026, 12, 10, hour, 0, 0, 0, time.UTC)
+		gate.BlocksEntry("BTCUSDC", h.now)
+	}
+	if h.client.callCount() != 1 {
+		t.Fatalf("want one request, got %d", h.client.callCount())
+	}
+}
+
+func TestExhaustedRequestsPauseEverythingUntilTheReset(t *testing.T) {
+	client, err := NewHTTPChartClient("test-key", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		body := `{"success":false,"error":{"code":"credits_exhausted","message":"used up","resets_at":"2026-12-20T00:00:00Z"}}`
+		return &http.Response{StatusCode: 429, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	provider := NewAssetFeedProvider(client)
+	provider.now = func() time.Time { return now }
+	warnings := 0
+	provider.warn = func(string, ...interface{}) { warnings++ }
+	gate := NewAssetFeedGate(provider)
+	for ; now.Before(time.Date(2026, 12, 19, 23, 0, 0, 0, time.UTC)); now = now.Add(7 * time.Hour) {
+		gate.BlocksEntry("BTCUSDC", now)
+		gate.BlocksEntry("ETHUSDC", now)
+	}
+	if calls != 1 || warnings != 1 {
+		t.Fatalf("want one request and one warning until the reset, got %d and %d", calls, warnings)
+	}
+	now = time.Date(2026, 12, 20, 0, 5, 0, 0, time.UTC)
+	gate.BlocksEntry("BTCUSDC", now)
+	if calls != 2 {
+		t.Fatalf("want a new request after the reset, got %d", calls)
 	}
 }

@@ -51,7 +51,7 @@ func assetFeedGate(flagEnabled bool) interfaces.SentimentGate {
 		return nil
 	}
 	logger.Infof("[ASSETFEED] sentiment gate on: new entries can be vetoed on a mentions spike with a sour mood")
-	return sentiment.NewMoodGate(provider)
+	return sentiment.NewAssetFeedGate(provider)
 }
 
 func main() {
