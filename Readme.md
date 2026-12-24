@@ -130,7 +130,7 @@ For legacy `MultiTrading` configuration options, see [CONFIGURATION.md](CONFIGUR
 
 ### Optional: AssetFeed sentiment gate
 
-Off by default. When switched on, `dualmom` reads daily mentions and mood for each coin from [AssetFeed](https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=bingo-bot) and skips a **new entry** when the newest published day (yesterday or the day before) had at least twice the average mentions of the up to 6 days before it and the mood index is 35 or lower. Held positions and exits are never touched.
+Off by default. When switched on, `dualmom` reads daily mentions and mood for each coin from [AssetFeed](https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=bingo-bot) and skips a **new entry** when the newest published day (yesterday or the day before) had at least twice the average mentions of the other days asked for (6 by default) and the mood index is 35 or lower. Held positions and exits are never touched.
 
 1. Get an API key at https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=bingo-bot.
 2. Put it in your environment or `.env` (never commit it): `ASSETFEED_API_KEY=...`. The key is read only from this variable.
@@ -138,10 +138,10 @@ Off by default. When switched on, `dualmom` reads daily mentions and mood for ea
 
 Good to know:
 
-- Every request asks for 7 days (`days=7`). The data is daily, covers finished UTC days only and can be late: the newest day may be the day before yesterday. A newer spike than that is not seen, and if the newest published day is older, nothing is vetoed.
-- The gate needs at least 3 days with data before the judged one. A missing value is not counted as zero, and a day with no mood value (too few posts) never blocks.
+- Requests ask for 7 days unless you set `ASSETFEED_DAYS` to 14, 30, 90, 180 or 365, which needs a key that includes that many days. The data is daily, covers finished UTC days only and can be late: the newest day may be the day before yesterday. A newer spike than that is not seen, and if the newest published day is older, nothing is vetoed.
+- The gate needs at least 3 days with data before the judged one (7 when you ask for more than 7 days). A missing value is not counted as zero, and a day with no mood value (too few posts) never blocks.
 - The mentions chart is asked for when a coin is about to be entered; the mood index only if the mentions spiked. An answer is kept in memory until the UTC day ends. If its newest day is late, or the request failed, the same chart is not asked for again for 6 hours (after an answer about that one chart, such as HTTP 403, for 24 hours).
-- When the key has no requests left, nothing is asked until the reset time the server sends.
+- When something is refused, the log says what happened and what to do: the key was not accepted, it does not include that many days, or it has no requests left for now. In the last case nothing is asked until the reset time the server sends, and the log repeats it once a day.
 - A request times out after 10 seconds. If the API is down, slow, or refuses the key, the bot logs a warning and carries on without the veto.
 - Requests grow with the number of coins, and a restart fetches again. The default 25-coin universe can use many requests a day, so check the request allowance of your key before enabling it.
 

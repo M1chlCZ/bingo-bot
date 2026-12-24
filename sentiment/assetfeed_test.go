@@ -424,7 +424,7 @@ func TestHTTPClientErrorsAreClassified(t *testing.T) {
 	}
 }
 
-func TestForbiddenTierRestrictedCarriesTheServerMessage(t *testing.T) {
+func TestForbiddenTierRestrictedSaysWhatToDo(t *testing.T) {
 	const message = "This key can read the last 30 days. Longer ranges need a higher level; contact the sender of the key."
 	body := `{"success":false,"error":{"code":"tier_restricted","message":"` + message + `"}}`
 	client := clientWith(t, func(*http.Request) (*http.Response, error) { return respond(403, body), nil })
@@ -437,8 +437,8 @@ func TestForbiddenTierRestrictedCarriesTheServerMessage(t *testing.T) {
 	if errors.As(err, &svc) {
 		t.Fatal("a restriction of the key is not a failure of the service")
 	}
-	if !strings.Contains(err.Error(), message) || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("the error must carry the status and the server's message, got %q", err)
+	if strings.Contains(err.Error(), message) || !strings.Contains(err.Error(), "set ASSETFEED_DAYS to 7") {
+		t.Fatalf("the error must say what to do in our own words, got %q", err)
 	}
 	if strings.Contains(err.Error(), "test-only-token") {
 		t.Fatal("the key leaked into an error")
@@ -446,8 +446,8 @@ func TestForbiddenTierRestrictedCarriesTheServerMessage(t *testing.T) {
 }
 
 func TestErrorMessagesAreSingleLineAndBounded(t *testing.T) {
-	body := `{"success":false,"error":{"code":"tier_restricted","message":"line one\nline two\r\n` + strings.Repeat("x", 2000) + `"}}`
-	client := clientWith(t, func(*http.Request) (*http.Response, error) { return respond(403, body), nil })
+	body := `{"success":false,"error":{"code":"unavailable","message":"line one\nline two\r\n` + strings.Repeat("x", 2000) + `"}}`
+	client := clientWith(t, func(*http.Request) (*http.Response, error) { return respond(422, body), nil })
 	_, err := client.Chart(context.Background(), ChartQuery{Class: "crypto", Identifier: "BTC", Kind: "index", Days: 90})
 	if err == nil || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 700 {
 		t.Fatalf("want one bounded line, got %d bytes: %q", len(err.Error()), err)
@@ -459,7 +459,7 @@ func TestErrorMessagesAreSingleLineAndBounded(t *testing.T) {
 
 func TestOtherErrorAnswersKeepTheirMessageToo(t *testing.T) {
 	client := clientWith(t, func(*http.Request) (*http.Response, error) {
-		return respond(429, `{"success":false,"error":{"code":"rate_limited","message":"Slow down."}}`), nil
+		return respond(500, `{"success":false,"error":{"code":"server_error","message":"Slow down."}}`), nil
 	})
 	_, err := client.Chart(context.Background(), ChartQuery{Class: "crypto", Identifier: "BTC", Kind: "index", Days: 7})
 	var svc *serviceError
@@ -484,8 +484,8 @@ func TestTierRestrictedIsLoggedOnceADayWithTheServerMessageAndDoesNotPauseOtherC
 			t.Fatalf("%s: want no data, got %v", pair, got)
 		}
 	}
-	if len(h.warnings) != 1 || !strings.Contains(h.warnings[0], message) {
-		t.Fatalf("want one warning with the server's message, got %v", h.warnings)
+	if len(h.warnings) != 1 || !strings.Contains(h.warnings[0], "does not include this data") || strings.Contains(h.warnings[0], message) {
+		t.Fatalf("want one warning in our own words, got %v", h.warnings)
 	}
 	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 7); len(got) != 1 {
 		t.Fatalf("a chart the key may read must still be served, got %v", got)
@@ -497,7 +497,7 @@ func TestTierRestrictedIsLoggedOnceADayWithTheServerMessageAndDoesNotPauseOtherC
 	// The next day the same refusal is reported again.
 	h.now = h.now.Add(24 * time.Hour)
 	h.provider.Readings("ETHUSDC", day("2026-12-10"), 7)
-	if len(h.warnings) != 2 || !strings.Contains(h.warnings[1], message) {
+	if len(h.warnings) != 2 || !strings.Contains(h.warnings[1], "does not include this data") {
 		t.Fatalf("want the warning again on the next day, got %v", h.warnings)
 	}
 }
@@ -671,12 +671,112 @@ func TestExhaustedRequestsPauseEverythingUntilTheReset(t *testing.T) {
 		gate.BlocksEntry("BTCUSDC", now)
 		gate.BlocksEntry("ETHUSDC", now)
 	}
-	if calls != 1 || warnings != 1 {
-		t.Fatalf("want one request and one warning until the reset, got %d and %d", calls, warnings)
+	if calls != 1 || warnings != 10 {
+		t.Fatalf("want one request and one warning a day until the reset, got %d and %d", calls, warnings)
 	}
 	now = time.Date(2026, 12, 20, 0, 5, 0, 0, time.UTC)
 	gate.BlocksEntry("BTCUSDC", now)
 	if calls != 2 {
 		t.Fatalf("want a new request after the reset, got %d", calls)
+	}
+}
+
+func TestDaysSettingComesFromTheEnvironment(t *testing.T) {
+	for value, want := range map[string]int{"": 7, "7": 7, "30": 30, " 365 ": 365} {
+		env := map[string]string{EnvAssetFeedEnabled: "true", EnvAssetFeedKey: "k", EnvAssetFeedDays: value}
+		provider, err := AssetFeedSettingsFromEnv(func(key string) string { return env[key] }).NewProvider()
+		if err != nil || provider.(*AssetFeedProvider).days != want {
+			t.Errorf("%q: want %d days, got %v %v", value, want, provider, err)
+		}
+	}
+	for _, value := range []string{"3", "10", "400", "a month"} {
+		env := map[string]string{EnvAssetFeedEnabled: "true", EnvAssetFeedKey: "k", EnvAssetFeedDays: value}
+		_, err := AssetFeedSettingsFromEnv(func(key string) string { return env[key] }).NewProvider()
+		if err == nil || !strings.Contains(err.Error(), "ASSETFEED_DAYS") {
+			t.Errorf("%q: want an error naming the variable, got %v", value, err)
+		}
+	}
+}
+
+func TestMoreDaysAreAskedForAndAveraged(t *testing.T) {
+	newest := "2026-12-08"
+	h := newHarness(func(q ChartQuery) (Chart, error) {
+		return chartEnding(newest, q.Days, func(i int) float64 {
+			if q.Kind == "index" {
+				return 30
+			}
+			if i == q.Days-1 {
+				return 2500
+			}
+			return 1000
+		}), nil
+	})
+	h.provider.days = 30
+	blocked, reason := NewAssetFeedGate(h.provider).BlocksEntry("BTCUSDC", h.now)
+	if !blocked || !strings.Contains(reason, "29-day average") {
+		t.Fatalf("want a block against 29 days, got %v %q", blocked, reason)
+	}
+	for _, q := range h.client.calls {
+		if q.Days != 30 {
+			t.Fatalf("want days=30, got %+v", q)
+		}
+	}
+}
+
+// answering builds a gate over the real HTTP client whose every request gets this answer.
+func answering(t *testing.T, days, status int, header http.Header, body string) (*MoodGate, *[]string, *time.Time) {
+	t.Helper()
+	client := clientWith(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	warnings := []string{}
+	provider := NewAssetFeedProvider(client)
+	provider.days = days
+	provider.now = func() time.Time { return now }
+	provider.warn = func(format string, args ...interface{}) { warnings = append(warnings, fmt.Sprintf(format, args...)) }
+	return NewAssetFeedGate(provider), &warnings, &now
+}
+
+func TestRefusalsSayWhatHappenedAndWhatToDo(t *testing.T) {
+	coded := func(code string) string {
+		return `{"success":false,"error":{"code":"` + code + `","message":"SERVER WORDING","resets_at":"2026-12-20T00:00:00Z"}}`
+	}
+	cases := []struct {
+		name   string
+		days   int
+		status int
+		body   string
+		want   string
+	}{
+		{"wrong key", 7, 401, coded("invalid_api_key"), "the API key was not accepted, check ASSETFEED_API_KEY"},
+		{"too many days", 30, 403, coded("tier_restricted"), "this key does not include that many days, set ASSETFEED_DAYS to 7"},
+		{"blocked account", 7, 403, `{"error":"account_blocked"}`, "this account cannot use the data right now"},
+		{"no requests left", 7, 429, coded("credits_exhausted"), "this key has no requests left for now, nothing is asked until 2026-12-20"},
+		{"not enough left", 7, 429, coded("insufficient_credits"), "this key has no requests left for now"},
+		{"organization limit", 7, 429, coded("member_limit_reached"), "this key has no requests left for now"},
+		{"payment required", 7, 402, coded("insufficient_credits"), "this key has no requests left for now"},
+		{"hourly limit", 7, 429, coded("rate_limited"), "too many requests in a short time, trying again later"},
+	}
+	for _, c := range cases {
+		gate, warnings, now := answering(t, c.days, c.status, http.Header{}, c.body)
+		if blocked, _ := gate.BlocksEntry("BTCUSDC", *now); blocked {
+			t.Errorf("%s: must not block", c.name)
+		}
+		if len(*warnings) != 1 || !strings.Contains((*warnings)[0], c.want) || strings.Contains((*warnings)[0], "SERVER WORDING") {
+			t.Errorf("%s: want %q, got %v", c.name, c.want, *warnings)
+		}
+	}
+}
+
+func TestAPauseIsReportedEveryDayItLasts(t *testing.T) {
+	gate, warnings, now := answering(t, 7, 429, http.Header{}, `{"error":{"code":"credits_exhausted","resets_at":"2026-12-20T00:00:00Z"}}`)
+	for day := 10; day <= 12; day++ {
+		*now = time.Date(2026, 12, day, 8, 0, 0, 0, time.UTC)
+		gate.BlocksEntry("BTCUSDC", *now)
+		gate.BlocksEntry("ETHUSDC", *now)
+	}
+	if len(*warnings) != 3 {
+		t.Fatalf("want one warning a day, got %v", *warnings)
 	}
 }
