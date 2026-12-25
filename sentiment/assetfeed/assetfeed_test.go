@@ -1,4 +1,4 @@
-package sentiment
+package assetfeed
 
 import (
 	"context"
@@ -11,7 +11,17 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/M1chlCZ/bingo-bot/sentiment"
 )
+
+func day(text string) time.Time {
+	parsed, err := time.Parse(dayLayout, text)
+	if err != nil {
+		panic(err)
+	}
+	return parsed
+}
 
 // fakeChart is a ChartClient that never touches the network.
 type fakeChart struct {
@@ -73,35 +83,18 @@ func steadyFeed(last string) func(ChartQuery) (Chart, error) {
 	}
 }
 
-func TestSettingsAreOffByDefault(t *testing.T) {
-	for name, env := range map[string]map[string]string{
-		"nothing set":        {},
-		"key without switch": {EnvAssetFeedKey: "k"},
-		"empty switch":       {EnvAssetFeedEnabled: "", EnvAssetFeedKey: "k"},
-		"false":              {EnvAssetFeedEnabled: "false", EnvAssetFeedKey: "k"},
-		"zero":               {EnvAssetFeedEnabled: "0", EnvAssetFeedKey: "k"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			settings := AssetFeedSettingsFromEnv(func(key string) string { return env[key] })
-			if settings.Enabled {
-				t.Fatal("must be disabled")
-			}
-			provider, err := settings.NewProvider()
-			if provider != nil || err != nil {
-				t.Fatalf("disabled settings must give no provider and no error, got %v %v", provider, err)
-			}
-		})
-	}
-}
-
-func TestSettingsEnabledByExplicitSwitchAndKeyFromEnvironment(t *testing.T) {
+// The switch belongs to main (-assetfeed, ASSETFEED_ENABLED); the settings read only the key and the window.
+func TestSettingsReadTheKeyButDoNotSwitchThemselvesOn(t *testing.T) {
 	env := map[string]string{EnvAssetFeedEnabled: "true", EnvAssetFeedKey: " test-key "}
 	settings := AssetFeedSettingsFromEnv(func(key string) string { return env[key] })
-	if !settings.Enabled || settings.APIKey != "test-key" {
+	if settings.Enabled || settings.APIKey != "test-key" {
 		t.Fatalf("unexpected settings: enabled=%v keyLen=%d", settings.Enabled, len(settings.APIKey))
 	}
-	provider, err := settings.NewProvider()
-	if err != nil || provider == nil {
+	if provider, err := settings.NewProvider(); provider != nil || err != nil {
+		t.Fatalf("disabled settings must give no provider and no error, got %v %v", provider, err)
+	}
+	settings.Enabled = true
+	if provider, err := settings.NewProvider(); provider == nil || err != nil {
 		t.Fatalf("want a provider, got %v %v", provider, err)
 	}
 }
@@ -228,7 +221,7 @@ func TestNetworkErrorFailsOpenWarnsAndDoesNotRetryAtOnce(t *testing.T) {
 	h := newHarness(func(ChartQuery) (Chart, error) {
 		return Chart{}, &serviceError{err: errors.New("dial tcp: i/o timeout")}
 	})
-	gate := NewMoodGate(h.provider)
+	gate := sentiment.NewMoodGate(h.provider)
 	at := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
 
 	for _, pair := range []string{"BTCUSDC", "ETHUSDC", "SOLUSDC"} {
@@ -286,7 +279,7 @@ func TestAnEmptyOrUnsuccessfulAnswerFailsOpen(t *testing.T) {
 	if got := h.provider.Readings("BTCUSDC", day("2026-12-09"), 5); got != nil {
 		t.Fatalf("want nil, got %v", got)
 	}
-	gate := NewMoodGate(h.provider)
+	gate := sentiment.NewMoodGate(h.provider)
 	if blocked, _ := gate.BlocksEntry("BTCUSDC", time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)); blocked {
 		t.Fatal("no data must not block")
 	}
@@ -331,7 +324,7 @@ func TestMoodGateBlocksOnAFeedThatShowsASourSpike(t *testing.T) {
 			return 1000
 		}), nil
 	})
-	gate := NewMoodGate(h.provider)
+	gate := sentiment.NewMoodGate(h.provider)
 	blocked, reason := gate.BlocksEntry("BTCUSDC", time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC))
 	if !blocked || reason == "" {
 		t.Fatalf("want a block with a reason, got %v %q", blocked, reason)
@@ -684,14 +677,14 @@ func TestExhaustedRequestsPauseEverythingUntilTheReset(t *testing.T) {
 func TestDaysSettingComesFromTheEnvironment(t *testing.T) {
 	for value, want := range map[string]int{"": 7, "7": 7, "30": 30, " 365 ": 365} {
 		env := map[string]string{EnvAssetFeedEnabled: "true", EnvAssetFeedKey: "k", EnvAssetFeedDays: value}
-		provider, err := AssetFeedSettingsFromEnv(func(key string) string { return env[key] }).NewProvider()
+		provider, err := enabledFromEnv(env).NewProvider()
 		if err != nil || provider.(*AssetFeedProvider).days != want {
 			t.Errorf("%q: want %d days, got %v %v", value, want, provider, err)
 		}
 	}
 	for _, value := range []string{"3", "10", "400", "a month"} {
 		env := map[string]string{EnvAssetFeedEnabled: "true", EnvAssetFeedKey: "k", EnvAssetFeedDays: value}
-		_, err := AssetFeedSettingsFromEnv(func(key string) string { return env[key] }).NewProvider()
+		_, err := enabledFromEnv(env).NewProvider()
 		if err == nil || !strings.Contains(err.Error(), "ASSETFEED_DAYS") {
 			t.Errorf("%q: want an error naming the variable, got %v", value, err)
 		}
@@ -724,7 +717,7 @@ func TestMoreDaysAreAskedForAndAveraged(t *testing.T) {
 }
 
 // answering builds a gate over the real HTTP client whose every request gets this answer.
-func answering(t *testing.T, days, status int, header http.Header, body string) (*MoodGate, *[]string, *time.Time) {
+func answering(t *testing.T, days, status int, header http.Header, body string) (*sentiment.MoodGate, *[]string, *time.Time) {
 	t.Helper()
 	client := clientWith(t, func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -778,5 +771,51 @@ func TestAPauseIsReportedEveryDayItLasts(t *testing.T) {
 	}
 	if len(*warnings) != 3 {
 		t.Fatalf("want one warning a day, got %v", *warnings)
+	}
+}
+
+func enabledFromEnv(env map[string]string) AssetFeedSettings {
+	settings := AssetFeedSettingsFromEnv(func(key string) string { return env[key] })
+	settings.Enabled = true
+	return settings
+}
+
+func TestARefusedLongerWindowPausesEveryChartForADay(t *testing.T) {
+	h := newHarness(func(ChartQuery) (Chart, error) {
+		return Chart{}, refusal(403, "tier_restricted", "", time.Time{}, 30)
+	})
+	h.provider.days = 30
+	gate := NewAssetFeedGate(h.provider)
+	for _, pair := range []string{"BTCUSDC", "ETHUSDC", "SOLUSDC"} {
+		gate.BlocksEntry(pair, h.now)
+	}
+	if h.client.callCount() != 1 || len(h.warnings) != 1 {
+		t.Fatalf("want one request and one warning, got %d and %v", h.client.callCount(), h.warnings)
+	}
+	h.now = h.now.Add(25 * time.Hour)
+	gate.BlocksEntry("ETHUSDC", h.now)
+	if h.client.callCount() != 2 {
+		t.Fatalf("want one new request after a day, got %d", h.client.callCount())
+	}
+}
+
+func TestAnAnswerWithoutAFinishedDayKeepsTheOlderOne(t *testing.T) {
+	h := newHarness(steadyFeed("2026-12-09"))
+	if len(h.provider.MentionReadings("BTCUSDC", day("2026-12-09"), 7)) == 0 {
+		t.Fatal("want readings from the first answer")
+	}
+	h.now = h.now.Add(24 * time.Hour)
+	h.client.respond = func(ChartQuery) (Chart, error) {
+		return chartEnding("2026-12-11", 1, constant(5)), nil // only the day still being counted
+	}
+	for i := 0; i < 2; i++ {
+		readings := h.provider.MentionReadings("BTCUSDC", day("2026-12-10"), 7)
+		if len(readings) == 0 || !readings[len(readings)-1].Day.Equal(day("2026-12-09")) {
+			t.Fatalf("call %d: the older answer must stay, got %v", i+1, readings)
+		}
+		h.now = h.now.Add(time.Hour)
+	}
+	if h.client.callCount() != 2 {
+		t.Fatalf("want no extra request within the recheck interval, got %d", h.client.callCount())
 	}
 }

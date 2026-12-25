@@ -1,4 +1,4 @@
-package sentiment
+package assetfeed
 
 import (
 	"context"
@@ -17,13 +17,14 @@ import (
 	"unicode"
 
 	"github.com/M1chlCZ/bingo-bot/logger"
+	"github.com/M1chlCZ/bingo-bot/sentiment"
 )
 
 // The AssetFeed provider is optional and off by default. It is the only code in this package that talks to the
 // network, and it only does so once it has been switched on with ASSETFEED_ENABLED and given a key in
 // ASSETFEED_API_KEY. Whatever goes wrong, it answers "no data", which the gates treat as "no veto".
 const (
-	// EnvAssetFeedEnabled switches the provider on. Anything but 1, true, yes or on leaves it off.
+	// EnvAssetFeedEnabled is the variable behind the -assetfeed flag. Unset, false or 0 is off; any other value is on.
 	EnvAssetFeedEnabled = "ASSETFEED_ENABLED"
 	// EnvAssetFeedKey is the only place the API key is read from.
 	EnvAssetFeedKey = "ASSETFEED_API_KEY"
@@ -67,13 +68,10 @@ type AssetFeedSettings struct {
 	Timeout time.Duration
 }
 
-// AssetFeedSettingsFromEnv reads ASSETFEED_ENABLED and ASSETFEED_API_KEY through getenv (os.Getenv in the bot).
+// AssetFeedSettingsFromEnv reads ASSETFEED_API_KEY and ASSETFEED_DAYS through getenv (os.Getenv in the bot). Whether
+// the provider is Enabled is left to the caller.
 func AssetFeedSettingsFromEnv(getenv func(string) string) AssetFeedSettings {
 	settings := AssetFeedSettings{APIKey: strings.TrimSpace(getenv(EnvAssetFeedKey)), Days: strings.TrimSpace(getenv(EnvAssetFeedDays))}
-	switch strings.ToLower(strings.TrimSpace(getenv(EnvAssetFeedEnabled))) {
-	case "1", "true", "yes", "on":
-		settings.Enabled = true
-	}
 	return settings
 }
 
@@ -91,7 +89,7 @@ func parseDays(text string) (int, error) {
 
 // NewProvider returns the provider, or nil and no error when the settings are off. A missing key is an error; the
 // caller is expected to log it and carry on without a provider.
-func (s AssetFeedSettings) NewProvider() (Provider, error) {
+func (s AssetFeedSettings) NewProvider() (sentiment.Provider, error) {
 	if !s.Enabled {
 		return nil, nil
 	}
@@ -350,7 +348,7 @@ func (e cacheEntry) current(now time.Time) bool {
 		!e.points[len(e.points)-1].Date.Before(today.AddDate(0, 0, -maxDataAge))
 }
 
-// AssetFeedProvider serves daily readings from a ChartClient. It always asks for historyDays days and keeps an answer
+// AssetFeedProvider serves daily readings from a ChartClient. It asks for 7 days unless told otherwise and keeps an answer
 // until the UTC day ends, or for recheckInterval when the newest day in it is late. It throws away the day that is still
 // in progress, and on any failure logs a warning and returns nothing instead of blocking the caller.
 type AssetFeedProvider struct {
@@ -363,8 +361,9 @@ type AssetFeedProvider struct {
 	lastRequest map[string]time.Time
 	failedUntil map[string]time.Time
 	pausedUntil time.Time
-	// noneLeft is why everything is paused when the key has run out of requests, nil otherwise.
-	noneLeft error
+	// refusedAll is why everything is paused when the key itself was refused (no requests left, or the window asked
+	// for is not included), nil otherwise.
+	refusedAll error
 	// days is the window asked for.
 	days int
 	// warnedOn is the UTC calendar day on which each kind of warning was last logged; see warnDaily.
@@ -374,8 +373,8 @@ type AssetFeedProvider struct {
 // NewAssetFeedGate is the mood gate for live use with AssetFeed. It judges the newest published day, yesterday or the
 // day before, against the other days asked for: up to 6 with the default 7 days, at least 3 of them with a value (7 when
 // more days are asked for).
-func NewAssetFeedGate(provider Provider) *MoodGate {
-	gate := NewMoodGate(provider)
+func NewAssetFeedGate(provider sentiment.Provider) *sentiment.MoodGate {
+	gate := sentiment.NewMoodGate(provider)
 	days := defaultDays
 	if assetFeed, ok := provider.(*AssetFeedProvider); ok {
 		days = assetFeed.days
@@ -399,17 +398,17 @@ func NewAssetFeedProvider(client ChartClient) *AssetFeedProvider {
 }
 
 // Readings implements Provider. Only pairs that map to a crypto asset (BTCUSDC -> BTC) are served.
-func (p *AssetFeedProvider) Readings(pair string, day time.Time, n int) []Reading {
+func (p *AssetFeedProvider) Readings(pair string, day time.Time, n int) []sentiment.Reading {
 	return p.readings(pair, day, n, true)
 }
 
 // MentionReadings is Readings without the index, at half the requests. MoodGate asks for the index only after the
 // mentions have spiked.
-func (p *AssetFeedProvider) MentionReadings(pair string, day time.Time, n int) []Reading {
+func (p *AssetFeedProvider) MentionReadings(pair string, day time.Time, n int) []sentiment.Reading {
 	return p.readings(pair, day, n, false)
 }
 
-func (p *AssetFeedProvider) readings(pair string, day time.Time, n int, withIndex bool) []Reading {
+func (p *AssetFeedProvider) readings(pair string, day time.Time, n int, withIndex bool) []sentiment.Reading {
 	if p == nil || p.client == nil || n <= 0 {
 		return nil
 	}
@@ -443,25 +442,25 @@ func (p *AssetFeedProvider) readings(pair string, day time.Time, n int, withInde
 
 // mergeReadings joins the two series by date. The window is the calendar days from..to; a day without a value does
 // not pull an older one into it, and a day with neither value is left out.
-func mergeReadings(mentions, index []ChartPoint, from, to time.Time) []Reading {
-	byDay := make(map[time.Time]*Reading)
-	add := func(points []ChartPoint, set func(*Reading, float64)) {
+func mergeReadings(mentions, index []ChartPoint, from, to time.Time) []sentiment.Reading {
+	byDay := make(map[time.Time]*sentiment.Reading)
+	add := func(points []ChartPoint, set func(*sentiment.Reading, float64)) {
 		for _, point := range points {
 			if point.Date.After(to) || point.Date.Before(from) {
 				continue
 			}
 			reading, found := byDay[point.Date]
 			if !found {
-				reading = &Reading{Day: point.Date, Index: math.NaN(), Mentions: math.NaN()}
+				reading = &sentiment.Reading{Day: point.Date, Index: math.NaN(), Mentions: math.NaN()}
 				byDay[point.Date] = reading
 			}
 			set(reading, point.Value)
 		}
 	}
-	add(mentions, func(r *Reading, v float64) { r.Mentions = v })
-	add(index, func(r *Reading, v float64) { r.Index = v })
+	add(mentions, func(r *sentiment.Reading, v float64) { r.Mentions = v })
+	add(index, func(r *sentiment.Reading, v float64) { r.Index = v })
 
-	out := make([]Reading, 0, len(byDay))
+	out := make([]sentiment.Reading, 0, len(byDay))
 	for _, reading := range byDay {
 		if reading.HasIndex() || reading.HasMentions() {
 			out = append(out, *reading)
@@ -486,10 +485,10 @@ func (p *AssetFeedProvider) series(asset, kind string) ([]ChartPoint, bool) {
 		p.mu.Unlock()
 		return entry.points, true
 	}
-	if p.noneLeft != nil && now.Before(p.pausedUntil) {
-		why := p.noneLeft
+	if p.refusedAll != nil && now.Before(p.pausedUntil) {
+		why := p.refusedAll
 		p.mu.Unlock()
-		p.warnDaily("quota", now, "[ASSETFEED] %v; entries are not vetoed", why)
+		p.warnDaily("refused", now, "[ASSETFEED] %v; entries are not vetoed", why)
 		return entry.points, have
 	}
 	last, asked := p.lastRequest[key]
@@ -512,24 +511,35 @@ func (p *AssetFeedProvider) series(asset, kind string) ([]ChartPoint, bool) {
 		p.mu.Lock()
 		switch {
 		case errors.As(err, &quota):
-			p.noneLeft = quota
+			p.refusedAll = quota
 			p.pausedUntil = quota.resetsAt
 			if !quota.resetsAt.After(now) {
 				p.pausedUntil = now.Add(retryAfterAssetError)
 			}
 		case errors.As(err, &service):
+			p.refusedAll = nil
 			p.pausedUntil = now.Add(retryAfterFailure)
 		case errors.As(err, &restricted):
-			p.failedUntil[key] = now.Add(retryAfterAssetError)
+			// A window longer than the default is refused for every chart alike, so asking for the others is pointless.
+			if p.days > defaultDays {
+				p.refusedAll = restricted
+				p.pausedUntil = now.Add(retryAfterAssetError)
+			} else {
+				p.failedUntil[key] = now.Add(retryAfterAssetError)
+			}
 		default:
 			p.failedUntil[key] = now.Add(retryAfterAssetError)
 		}
 		p.mu.Unlock()
 		if quota != nil {
-			p.warnDaily("quota", now, "[ASSETFEED] %v; entries are not vetoed", err)
+			p.warnDaily("refused", now, "[ASSETFEED] %v; entries are not vetoed", err)
 		} else if restricted != nil {
 			// It is the same for every chart, so say it once a day.
-			p.warnDaily("restricted|"+err.Error(), now, "[ASSETFEED] %s %s: %v; continuing without it", asset, kind, err)
+			topic := "restricted|" + err.Error()
+			if p.days > defaultDays {
+				topic = "refused"
+			}
+			p.warnDaily(topic, now, "[ASSETFEED] %s %s: %v; continuing without it", asset, kind, err)
 		} else {
 			p.warn("[ASSETFEED] %s %s: %v; continuing without it", asset, kind, err)
 		}
@@ -545,20 +555,24 @@ func (p *AssetFeedProvider) series(asset, kind string) ([]ChartPoint, bool) {
 	}
 	fresh := cacheEntry{points: finished, fetched: now}
 	p.mu.Lock()
+	// An answer with no finished day does not replace an older one that has some.
+	if old := p.cache[key]; len(finished) == 0 && len(old.points) > 0 {
+		fresh = old
+	}
 	p.cache[key] = fresh
-	p.noneLeft = nil
+	p.refusedAll = nil
 	delete(p.failedUntil, key)
 	p.mu.Unlock()
 
 	if !fresh.current(now) {
 		newest := "none"
-		if len(finished) > 0 {
-			newest = finished[len(finished)-1].Date.Format(dayLayout)
+		if len(fresh.points) > 0 {
+			newest = fresh.points[len(fresh.points)-1].Date.Format(dayLayout)
 		}
 		p.warnDaily("late", now, "[ASSETFEED] data is late (%s %s, newest day %s); entries are not vetoed until newer data arrives",
 			asset, kind, newest)
 	}
-	return finished, true
+	return fresh.points, true
 }
 
 // warnDaily logs a warning at most once per UTC calendar day for each topic, however many calls hit the same problem.
