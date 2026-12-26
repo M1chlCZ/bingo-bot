@@ -121,11 +121,17 @@ Backtested with `strategies/dualmom/backtest.go` over 5 years of `4h` Binance Sp
 | `-dry-run` | `DRY_RUN` | `false` | Paper trading mode: simulates orders and 0.10% fees without placing real Binance orders |
 | `-dry-run-balance` | `DRY_RUN_BALANCE` | `500` | Virtual starting USDC capital used when `DRY_RUN=true` |
 | `-target-vol` | `DUALMOM_TARGET_VOL` | `0.35` | Annualized portfolio volatility target (validated plateau: `0.25` conservative to `0.40` aggressive) |
+| `-assetfeed` | `ASSETFEED_ENABLED` | `false` | Optional AssetFeed sentiment gate for new dualmom entries (see below); needs `ASSETFEED_API_KEY` |
 | `-state-path` | `DUALMOM_STATE_PATH` | `/app/data/dualmom_state.json` or `./dualmom_state.json` | Path for persisted bot and paper portfolio state |
 | `-log` | `LOG_LEVEL` | `info` | Logging verbosity (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-color` | `COLOR_ENABLED` | `true` | Enable ANSI color output |
 
 For legacy `MultiTrading` configuration options, see [CONFIGURATION.md](CONFIGURATION.md).
+
+### Optional: AssetFeed sentiment gate
+
+Off by default. With `-assetfeed` and `ASSETFEED_API_KEY`, `dualmom` can veto new entries using daily mentions and mood from [AssetFeed](https://assetfeed.com/market-data/api).
+This live 7-day rule is experimental and is not covered by the 14-day CSV backtest. Setup and behavior: [sentiment/assetfeed/README.md](sentiment/assetfeed/README.md).
 
 ---
 
@@ -189,7 +195,7 @@ bingo-bot/
 ├── logger/                 # Structured logger and env helpers
 ├── metrics/                # Periodic performance summary reporting
 ├── models/                 # Domain models (CandleStick, MarketState, ActiveTrade, etc.)
-├── sentiment/              # Causal daily sentiment replay provider and MoodGate
+├── sentiment/              # Causal daily sentiment replay provider and MoodGate (assetfeed/: optional live provider)
 ├── strategies/
 │   ├── dualmom/            # All-Regime 4h Volatility-Targeted Dual Momentum engine & backtester
 │   ├── compound.go         # Legacy multi-indicator compound strategy
